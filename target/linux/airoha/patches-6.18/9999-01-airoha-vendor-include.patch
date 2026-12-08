@@ -1,0 +1,384 @@
+diff --git a/include/dt-bindings/clock/en7523-clk.h b/include/dt-bindings/clock/en7523-clk.h
+--- a/include/dt-bindings/clock/en7523-clk.h
++++ b/include/dt-bindings/clock/en7523-clk.h
+@@ -11,6 +11,7 @@
+ #define EN7523_CLK_NPU		5
+ #define EN7523_CLK_CRYPTO	6
+ #define EN7523_CLK_PCIE		7
++#define EN7523_CLK_CPU		8
+ 
+ #define EN7581_CLK_EMMC		8
+ 
+diff --git a/include/dt-bindings/leds/common.h b/include/dt-bindings/leds/common.h
+--- a/include/dt-bindings/leds/common.h
++++ b/include/dt-bindings/leds/common.h
+@@ -103,6 +103,7 @@
+ #define LED_FUNCTION_TORCH "torch"
+ #define LED_FUNCTION_TX "tx"
+ #define LED_FUNCTION_USB "usb"
++#define LED_FUNCTION_VOIP "voip"
+ #define LED_FUNCTION_WAN "wan"
+ #define LED_FUNCTION_WAN_ONLINE "wan-online"
+ #define LED_FUNCTION_WLAN "wlan"
+@@ -110,5 +111,7 @@
+ #define LED_FUNCTION_WLAN_5GHZ "wlan-5ghz"
+ #define LED_FUNCTION_WLAN_6GHZ "wlan-6ghz"
+ #define LED_FUNCTION_WPS "wps"
++#define LED_FUNCTION_XPON "xpon"
++#define LED_FUNCTION_XPON_LOS "xpon-los"
+ 
+ #endif /* __DT_BINDINGS_LEDS_H */
+diff --git a/include/linux/hwmon.h b/include/linux/hwmon.h
+--- a/include/linux/hwmon.h
++++ b/include/linux/hwmon.h
+@@ -14,9 +14,13 @@
+ 
+ #include <linux/bitops.h>
+ #include <linux/cleanup.h>
++#include <linux/err.h>
++#include <linux/kconfig.h>
+ 
+ struct device;
+ struct attribute_group;
++struct fwnode_handle;
++struct notifier_block;
+ 
+ enum hwmon_sensor_types {
+ 	hwmon_chip,
+@@ -499,6 +503,96 @@
+ DEFINE_GUARD(hwmon_lock, struct device *, hwmon_lock(_T), hwmon_unlock(_T))
+ 
+ /**
++ * struct hwmon_event_data - payload for kernel-to-kernel hwmon event notifiers
++ * @hdev: hwmon class device reporting the event
++ * @type: sensor type
++ * @attr: sensor attribute enum value
++ * @channel: zero-based sensor channel index
++ */
++struct hwmon_event_data {
++	struct device *hdev;
++	enum hwmon_sensor_types type;
++	u32 attr;
++	int channel;
++};
++
++#if IS_REACHABLE(CONFIG_HWMON)
++struct device *hwmon_device_get_by_parent(struct device *parent);
++struct device *hwmon_device_get_by_fwnode(struct fwnode_handle *fwnode);
++struct device *hwmon_device_get_by_name(const char *name);
++void hwmon_device_put(struct device *hdev);
++
++bool hwmon_has_attr(struct device *hdev, enum hwmon_sensor_types type,
++		    u32 attr, int channel);
++int hwmon_channel_count(struct device *hdev, enum hwmon_sensor_types type);
++int hwmon_read(struct device *hdev, enum hwmon_sensor_types type,
++	       u32 attr, int channel, long *val);
++int hwmon_read_string(struct device *hdev, enum hwmon_sensor_types type,
++		      u32 attr, int channel, const char **str);
++
++int hwmon_register_notifier(struct device *hdev, struct notifier_block *nb);
++int hwmon_unregister_notifier(struct device *hdev, struct notifier_block *nb);
++#else
++static inline struct device *hwmon_device_get_by_parent(struct device *parent)
++{
++	return NULL;
++}
++
++static inline struct device *
++hwmon_device_get_by_fwnode(struct fwnode_handle *fwnode)
++{
++	return NULL;
++}
++
++static inline struct device *hwmon_device_get_by_name(const char *name)
++{
++	return NULL;
++}
++
++static inline void hwmon_device_put(struct device *hdev)
++{
++}
++
++static inline bool hwmon_has_attr(struct device *hdev,
++				  enum hwmon_sensor_types type,
++				  u32 attr, int channel)
++{
++	return false;
++}
++
++static inline int hwmon_channel_count(struct device *hdev,
++				      enum hwmon_sensor_types type)
++{
++	return -EOPNOTSUPP;
++}
++
++static inline int hwmon_read(struct device *hdev, enum hwmon_sensor_types type,
++			     u32 attr, int channel, long *val)
++{
++	return -EOPNOTSUPP;
++}
++
++static inline int hwmon_read_string(struct device *hdev,
++				    enum hwmon_sensor_types type,
++				    u32 attr, int channel, const char **str)
++{
++	return -EOPNOTSUPP;
++}
++
++static inline int hwmon_register_notifier(struct device *hdev,
++					  struct notifier_block *nb)
++{
++	return -EOPNOTSUPP;
++}
++
++static inline int hwmon_unregister_notifier(struct device *hdev,
++					    struct notifier_block *nb)
++{
++	return -EOPNOTSUPP;
++}
++#endif
++
++/**
+  * hwmon_is_bad_char - Is the char invalid in a hwmon name
+  * @ch: the char to be considered
+  *
+diff --git a/include/linux/mtd/spinand.h b/include/linux/mtd/spinand.h
+--- a/include/linux/mtd/spinand.h
++++ b/include/linux/mtd/spinand.h
+@@ -418,6 +418,8 @@
+ #define SPINAND_HAS_PROG_PLANE_SELECT_BIT		BIT(2)
+ #define SPINAND_HAS_READ_PLANE_SELECT_BIT		BIT(3)
+ #define SPINAND_NO_RAW_ACCESS				BIT(4)
++#define SPINAND_BBM_1_BYTE				BIT(6)
++#define SPINAND_BBM_SECOND_PAGE				BIT(7)
+ 
+ /**
+  * struct spinand_ondie_ecc_conf - private SPI-NAND on-die ECC engine structure
+diff --git a/include/linux/serial_8250.h b/include/linux/serial_8250.h
+--- a/include/linux/serial_8250.h
++++ b/include/linux/serial_8250.h
+@@ -195,7 +195,6 @@
+ void serial8250_do_set_divisor(struct uart_port *port, unsigned int baud,
+ 			       unsigned int quot);
+ int fsl8250_handle_irq(struct uart_port *port);
+-int en7523_set_uart_baud_rate(struct uart_port *port, unsigned int baud);
+ void serial8250_handle_irq_locked(struct uart_port *port, unsigned int iir);
+ int serial8250_handle_irq(struct uart_port *port, unsigned int iir);
+ u16 serial8250_rx_chars(struct uart_8250_port *up, u16 lsr);
+diff --git a/include/linux/soc/airoha/airoha_offload.h b/include/linux/soc/airoha/airoha_offload.h
+--- a/include/linux/soc/airoha/airoha_offload.h
++++ b/include/linux/soc/airoha/airoha_offload.h
+@@ -6,14 +6,28 @@
+ #ifndef AIROHA_OFFLOAD_H
+ #define AIROHA_OFFLOAD_H
+ 
++#include <linux/err.h>
++#include <linux/io.h>
+ #include <linux/skbuff.h>
+ #include <linux/spinlock.h>
+ #include <linux/workqueue.h>
++#include <net/pkt_cls.h>
++
++struct device;
++struct device_node;
++struct net_device;
++struct napi_struct;
++
++/* Consumes a validated Ethernet exception from the EN7523 NPU host ring. */
++void airoha_npu_rx_skb(struct sk_buff *skb, struct napi_struct *napi,
++		       u8 vif, u8 reason, u16 hash);
+ 
+ enum {
+ 	PPE_CPU_REASON_HIT_UNBIND_RATE_REACHED = 0x0f,
+ };
+ 
++#define AIROHA_PPE_RX_GEM_NONE 0xffff
++
+ struct airoha_ppe_dev {
+ 	struct {
+ 		int (*setup_tc_block_cb)(struct airoha_ppe_dev *dev,
+@@ -21,9 +35,17 @@
+ 		void (*check_skb)(struct airoha_ppe_dev *dev,
+ 				  struct sk_buff *skb, u16 hash,
+ 				  bool rx_wlan);
++		void (*check_skb_reason)(struct airoha_ppe_dev *dev,
++					 struct sk_buff *skb, u16 hash,
++					 u8 reason, u16 ingress_gem);
++		int (*setup_tc)(struct airoha_ppe_dev *dev,
++				struct net_device *netdev,
++				enum tc_setup_type type, void *type_data);
+ 	} ops;
+ 
+ 	void *priv;
++	struct device *parent;
++	bool enabled;
+ };
+ 
+ #if (IS_BUILTIN(CONFIG_NET_AIROHA) || IS_MODULE(CONFIG_NET_AIROHA))
+@@ -42,6 +64,27 @@
+ {
+ 	dev->ops.check_skb(dev, skb, hash, rx_wlan);
+ }
++
++static inline void
++airoha_ppe_dev_check_skb_reason(struct airoha_ppe_dev *dev,
++				struct sk_buff *skb, u16 hash, u8 reason,
++				u16 ingress_gem)
++{
++	if (dev && dev->ops.check_skb_reason)
++		dev->ops.check_skb_reason(dev, skb, hash, reason, ingress_gem);
++}
++
++static inline int airoha_ppe_dev_setup_tc(struct airoha_ppe_dev *dev,
++					  struct net_device *netdev,
++					 enum tc_setup_type type,
++					 void *type_data)
++{
++	if (!dev || !dev->ops.setup_tc)
++		return -EOPNOTSUPP;
++
++	return dev->ops.setup_tc(dev, netdev, type, type_data);
++}
++
+ #else
+ static inline struct airoha_ppe_dev *airoha_ppe_get_dev(struct device *dev)
+ {
+@@ -63,9 +106,24 @@
+ 					    bool rx_wlan)
+ {
+ }
++
++static inline void
++airoha_ppe_dev_check_skb_reason(struct airoha_ppe_dev *dev,
++				struct sk_buff *skb, u16 hash, u8 reason,
++				u16 ingress_gem)
++{
++}
++
++static inline int airoha_ppe_dev_setup_tc(struct airoha_ppe_dev *dev,
++					  struct net_device *netdev,
++					 enum tc_setup_type type,
++					 void *type_data)
++{
++	return -EOPNOTSUPP;
++}
++
+ #endif
+ 
+-#define NPU_NUM_CORES		8
+ #define NPU_NUM_IRQ		6
+ #define NPU_RX0_DESC_NUM	512
+ #define NPU_RX1_DESC_NUM	512
+@@ -112,6 +170,23 @@
+ 	u8 txwi[NPU_TXWI_LEN];
+ } __packed;
+ 
++enum airoha_npu_version {
++	NPU_V1 = 1, /* EN7523 */
++	NPU_V2,     /* AN7581 */
++	NPU_V2_S,   /* AN7552 */
++	NPU_V2_P,   /* AN7583 */
++};
++
++enum airoha_npu_wlan_chip {
++	AIROHA_NPU_WLAN_NONE,
++	AIROHA_NPU_WLAN_MT7915,
++	AIROHA_NPU_WLAN_MT7915_DBDC,
++	AIROHA_NPU_WLAN_MT7916,
++	AIROHA_NPU_WLAN_MT7990,
++	AIROHA_NPU_WLAN_MT7992,
++	AIROHA_NPU_WLAN_MT7996,
++};
++
+ enum airoha_npu_wlan_set_cmd {
+ 	WLAN_FUNC_SET_WAIT_PCIE_ADDR,
+ 	WLAN_FUNC_SET_WAIT_DESC,
+@@ -147,6 +222,7 @@
+ 	WLAN_FUNC_SET_WAIT_ARHT_CHIP_INFO,
+ 	WLAN_FUNC_SET_WAIT_TX_BUF_CHECK_ADDR,
+ 	WLAN_FUNC_SET_WAIT_TOKEN_ID_SIZE,
++	WLAN_FUNC_SET_WAIT_MAX,
+ };
+ 
+ enum airoha_npu_wlan_get_cmd {
+@@ -161,12 +237,16 @@
+ 	WLAN_FUNC_GET_WAIT_NPU_SUPPORT_MAP,
+ 	WLAN_FUNC_GET_WAIT_MDC_LOCK_ADDRESS,
+ 	WLAN_FUNC_GET_WAIT_NPU_VERSION,
++	WLAN_FUNC_GET_WAIT_MAX,
+ };
+ 
+ struct airoha_npu {
+ #if (IS_BUILTIN(CONFIG_NET_AIROHA_NPU) || IS_MODULE(CONFIG_NET_AIROHA_NPU))
+ 	struct device *dev;
+ 	struct regmap *regmap;
++	struct regmap *scu_regmap;
++
++	const struct airoha_npu_soc_data *soc_data;
+ 
+ 	struct airoha_npu_core {
+ 		struct airoha_npu *npu;
+@@ -176,7 +256,7 @@
+ 		/* Coherent bounce buffer for mailbox cmd/rsp */
+ 		void *buf;
+ 		dma_addr_t addr;
+-	} cores[NPU_NUM_CORES];
++	} *cores;
+ 
+ 	int irqs[NPU_NUM_IRQ];
+ 
+diff --git a/include/linux/soc/mediatek/mtk_wed.h b/include/linux/soc/mediatek/mtk_wed.h
+--- a/include/linux/soc/mediatek/mtk_wed.h
++++ b/include/linux/soc/mediatek/mtk_wed.h
+@@ -84,7 +84,7 @@
+ };
+ 
+ struct mtk_wed_device {
+-#ifdef CONFIG_NET_MEDIATEK_SOC_WED
++#if IS_ENABLED(CONFIG_NET_MEDIATEK_WED_COMMON)
+ 	const struct mtk_wed_ops *ops;
+ 	struct device *dev;
+ 	struct mtk_wed_hw *hw;
+@@ -240,13 +240,15 @@
+ };
+ 
+ extern const struct mtk_wed_ops __rcu *mtk_soc_wed_ops;
++int mtk_wed_ops_register(const struct mtk_wed_ops *ops);
++void mtk_wed_ops_unregister(const struct mtk_wed_ops *ops);
+ 
+ static inline int
+ mtk_wed_device_attach(struct mtk_wed_device *dev)
+ {
+ 	int ret = -ENODEV;
+ 
+-#ifdef CONFIG_NET_MEDIATEK_SOC_WED
++#if IS_ENABLED(CONFIG_NET_MEDIATEK_WED_COMMON)
+ 	rcu_read_lock();
+ 	dev->ops = rcu_dereference(mtk_soc_wed_ops);
+ 	if (dev->ops)
+@@ -263,7 +265,7 @@
+ 
+ static inline bool mtk_wed_get_rx_capa(struct mtk_wed_device *dev)
+ {
+-#ifdef CONFIG_NET_MEDIATEK_SOC_WED
++#if IS_ENABLED(CONFIG_NET_MEDIATEK_WED_COMMON)
+ 	if (dev->version == 3)
+ 		return dev->wlan.hw_rro;
+ 
+@@ -275,14 +277,14 @@
+ 
+ static inline bool mtk_wed_is_amsdu_supported(struct mtk_wed_device *dev)
+ {
+-#ifdef CONFIG_NET_MEDIATEK_SOC_WED
++#if IS_ENABLED(CONFIG_NET_MEDIATEK_WED_COMMON)
+ 	return dev->version == 3;
+ #else
+ 	return false;
+ #endif
+ }
+ 
+-#ifdef CONFIG_NET_MEDIATEK_SOC_WED
++#if IS_ENABLED(CONFIG_NET_MEDIATEK_WED_COMMON)
+ #define mtk_wed_device_active(_dev) !!(_dev)->ops
+ #define mtk_wed_device_detach(_dev) (_dev)->ops->detach(_dev)
+ #define mtk_wed_device_start(_dev, _mask) (_dev)->ops->start(_dev, _mask)

@@ -1,0 +1,102 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/net/airoha,en7580-xpon.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Airoha / EcoNet xPON MAC Controller
+
+maintainers:
+  - Airoha Linux Maintainers <linux-airoha@lists.infradead.org>
+
+description: |
+  Airoha and EcoNet integrated xPON MAC (GPON, EPON, XG-PON, XGS-PON, XEPON,
+  and optional Time-of-Day PHC).
+
+  The xPON MAC node only describes its own hardware resources, its digital
+  xPON PHY (xpon-phys), its analog BoB optical front-ends (bobs), and the
+  physical subscriber Ethernet ports controlled by OLT commands (xpon-unis).
+  It does NOT reference the Ethernet netdev (gdm2_pon references this node
+  one-way via airoha,xpon) and does NOT fix ONU type in Devicetree (ONU type
+  is configured at runtime via net/xpon config).
+
+properties:
+  compatible:
+    enum:
+      - econet,en751221-xpon
+      - airoha,en751627-xpon
+      - airoha,en7528-xpon
+      - airoha,en7580-xpon
+      - airoha,en7523-xpon
+      - airoha,an7552-xpon
+      - airoha,an7581-xpon
+      - airoha,an7583-xpon
+
+  reg:
+    minItems: 1
+    maxItems: 2
+
+  reg-names:
+    minItems: 1
+    maxItems: 2
+
+  interrupts:
+    minItems: 1
+    maxItems: 3
+
+  interrupt-names:
+    minItems: 1
+    maxItems: 3
+
+  resets:
+    maxItems: 1
+
+  reset-names:
+    const: mac
+
+  airoha,scu:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: Phandle to the SoC SCU syscon node for WAN mux and dying gasp.
+
+  xpon-phys:
+    $ref: /schemas/types.yaml#/definitions/phandle-array
+    maxItems: 1
+    description: Phandle to the digital xPON PHY provider.
+
+  bobs:
+    $ref: /schemas/types.yaml#/definitions/phandle-array
+    description: |
+      Phandles to one or more BOSA-on-Board (BoB) optical front-ends attached
+      to this xPON MAC.
+
+  xpon-unis:
+    $ref: /schemas/types.yaml#/definitions/phandle-array
+    description: |
+      Ordered phandles to physical subscriber Ethernet UNI ports (DSA or MAC
+      port nodes) controlled by OLT OMCI/OAM administrative state commands.
+
+required:
+  - compatible
+  - reg
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/interrupt-controller/arm-gic.h>
+    xpon: xmac@1fb60000 {
+        compatible = "airoha,an7581-xpon";
+        reg = <0x0 0x1fb60000 0x0 0x10000>,
+              <0x0 0x1fbe2300 0x0 0xd4>;
+        reg-names = "mac", "tod";
+        interrupts = <GIC_SPI 42 IRQ_TYPE_LEVEL_HIGH>,
+                     <GIC_SPI 34 IRQ_TYPE_LEVEL_HIGH>,
+                     <GIC_SPI 78 IRQ_TYPE_LEVEL_HIGH>;
+        interrupt-names = "mac", "dying-gasp", "tod";
+        resets = <&scuclk 24>;
+        reset-names = "mac";
+        xpon-phys = <&xpon_phy>;
+        bobs = <&bosa0>;
+        xpon-unis = <&gsw_port0>, <&gsw_port1>, <&gsw_port2>, <&gsw_port3>;
+        airoha,scu = <&scuclk>;
+    };

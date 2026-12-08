@@ -1,0 +1,280 @@
+diff --git a/drivers/mtd/nand/Makefile b/drivers/mtd/nand/Makefile
+--- a/drivers/mtd/nand/Makefile
++++ b/drivers/mtd/nand/Makefile
+@@ -3,7 +3,7 @@
+ nandcore-objs := core.o bbt.o
+ obj-$(CONFIG_MTD_NAND_CORE) += nandcore.o
+ obj-$(CONFIG_MTD_NAND_ECC_MEDIATEK) += ecc-mtk.o
+-obj-$(CONFIG_MTD_NAND_MTK_BMT)	+= mtk_bmt.o mtk_bmt_v2.o mtk_bmt_bbt.o mtk_bmt_nmbm.o
++obj-$(CONFIG_MTD_NAND_MTK_BMT)	+= mtk_bmt.o mtk_bmt_v2.o mtk_bmt_bbt.o mtk_bmt_nmbm.o en75_bmt.o
+ obj-$(CONFIG_MTD_NAND_ECC_REALTEK) += ecc-realtek.o
+ obj-$(CONFIG_SPI_QPIC_SNAND) += qpic_common.o
+ obj-$(CONFIG_MTD_NAND_QCOM) += qpic_common.o
+diff --git a/drivers/mtd/nand/mtk_bmt.c b/drivers/mtd/nand/mtk_bmt.c
+--- a/drivers/mtd/nand/mtk_bmt.c
++++ b/drivers/mtd/nand/mtk_bmt.c
+@@ -421,6 +421,8 @@
+ 		bmtd.ops = &mtk_bmt_nmbm_ops;
+ 	else if (of_property_read_bool(np, "mediatek,bbt"))
+ 		bmtd.ops = &mtk_bmt_bbt_ops;
++	else if (of_property_read_bool(np, "econet,bmt"))
++		bmtd.ops = &en75_bmt_ops;
+ 	else
+ 		return 0;
+ 
+diff --git a/drivers/mtd/nand/mtk_bmt.h b/drivers/mtd/nand/mtk_bmt.h
+--- a/drivers/mtd/nand/mtk_bmt.h
++++ b/drivers/mtd/nand/mtk_bmt.h
+@@ -77,6 +77,7 @@
+ extern const struct mtk_bmt_ops mtk_bmt_v2_ops;
+ extern const struct mtk_bmt_ops mtk_bmt_bbt_ops;
+ extern const struct mtk_bmt_ops mtk_bmt_nmbm_ops;
++extern const struct mtk_bmt_ops en75_bmt_ops;
+ 
+ static inline u32 blk_pg(u16 block)
+ {
+diff --git a/drivers/mtd/nand/spi/core.c b/drivers/mtd/nand/spi/core.c
+--- a/drivers/mtd/nand/spi/core.c
++++ b/drivers/mtd/nand/spi/core.c
+@@ -986,31 +986,54 @@
+ 	return ret;
+ }
+ 
++static unsigned int spinand_bbm_len(const struct spinand_device *spinand)
++{
++	return spinand->flags & SPINAND_BBM_1_BYTE ? 1 : 2;
++}
++
++static unsigned int spinand_bbm_npages(const struct spinand_device *spinand)
++{
++	return spinand->flags & SPINAND_BBM_SECOND_PAGE ? 2 : 1;
++}
++
+ static bool spinand_isbad(struct nand_device *nand, const struct nand_pos *pos)
+ {
+ 	struct spinand_device *spinand = nand_to_spinand(nand);
+ 	u8 marker[2] = { };
+ 	struct nand_page_io_req req = {
+ 		.pos = *pos,
+-		.ooblen = sizeof(marker),
+ 		.ooboffs = 0,
+ 		.oobbuf.in = marker,
+ 		.mode = MTD_OPS_RAW,
+ 	};
+-	int ret;
++	unsigned int marker_len = spinand_bbm_len(spinand);
++	unsigned int npages = spinand_bbm_npages(spinand);
++	int ret, i, j;
+ 
+-	spinand_select_target(spinand, pos->target);
++	ret = spinand_select_target(spinand, pos->target);
++	if (ret)
++		return true;
+ 
+-	ret = spinand_read_page(spinand, &req);
+-	if (ret == -EOPNOTSUPP) {
+-		/* Retry with ECC in case raw access is not supported */
+-		req.mode = MTD_OPS_PLACE_OOB;
+-		spinand_read_page(spinand, &req);
++	for (i = 0; i < npages; i++) {
++		req.pos.page = i;
++		req.ooblen = marker_len;
++		req.mode = MTD_OPS_RAW;
++		memset(marker, 0, sizeof(marker));
++
++		ret = spinand_read_page(spinand, &req);
++		if (ret == -EOPNOTSUPP) {
++			/* Retry with ECC in case raw access is not supported */
++			req.mode = MTD_OPS_PLACE_OOB;
++			ret = spinand_read_page(spinand, &req);
++		}
++		if (ret < 0)
++			return true;
++
++		for (j = 0; j < marker_len; j++)
++			if (marker[j] != 0xff)
++				return true;
+ 	}
+ 
+-	if (marker[0] != 0xff || marker[1] != 0xff)
+-		return true;
+-
+ 	return false;
+ }
+ 
+@@ -1036,21 +1059,30 @@
+ 	struct nand_page_io_req req = {
+ 		.pos = *pos,
+ 		.ooboffs = 0,
+-		.ooblen = sizeof(marker),
+ 		.oobbuf.out = marker,
+ 		.mode = MTD_OPS_RAW,
+ 	};
+-	int ret;
++	unsigned int marker_len = spinand_bbm_len(spinand);
++	unsigned int npages = spinand_bbm_npages(spinand);
++	int ret, res, i;
+ 
+ 	ret = spinand_select_target(spinand, pos->target);
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = spinand_write_page(spinand, &req);
+-	if (ret == -EOPNOTSUPP) {
+-		/* Retry with ECC in case raw access is not supported */
+-		req.mode = MTD_OPS_PLACE_OOB;
+-		ret = spinand_write_page(spinand, &req);
++	for (i = 0; i < npages; i++) {
++		req.pos.page = i;
++		req.ooblen = marker_len;
++		req.mode = MTD_OPS_RAW;
++
++		res = spinand_write_page(spinand, &req);
++		if (res == -EOPNOTSUPP) {
++			/* Retry with ECC in case raw access is not supported */
++			req.mode = MTD_OPS_PLACE_OOB;
++			res = spinand_write_page(spinand, &req);
++		}
++		if (!ret)
++			ret = res;
+ 	}
+ 
+ 	return ret;
+diff --git a/drivers/mtd/nand/spi/esmt.c b/drivers/mtd/nand/spi/esmt.c
+--- a/drivers/mtd/nand/spi/esmt.c
++++ b/drivers/mtd/nand/spi/esmt.c
+@@ -108,6 +108,44 @@
+ 	.free = f50l1g41lb_ooblayout_free,
+ };
+ 
++#define F50L1G41A_OOB_SECTION_COUNT		4
++#define F50L1G41A_OOB_SECTION_SIZE		16
++#define F50L1G41A_OOB_ECC_OFFSET		1
++#define F50L1G41A_OOB_ECC_SIZE			7
++#define F50L1G41A_OOB_FREE_OFFSET		8
++#define F50L1G41A_OOB_FREE_SIZE			8
++
++static int f50l1g41a_ooblayout_ecc(struct mtd_info *mtd, int section,
++				   struct mtd_oob_region *region)
++{
++	if (section >= F50L1G41A_OOB_SECTION_COUNT)
++		return -ERANGE;
++
++	region->offset = section * F50L1G41A_OOB_SECTION_SIZE +
++			 F50L1G41A_OOB_ECC_OFFSET;
++	region->length = F50L1G41A_OOB_ECC_SIZE;
++
++	return 0;
++}
++
++static int f50l1g41a_ooblayout_free(struct mtd_info *mtd, int section,
++				    struct mtd_oob_region *region)
++{
++	if (section >= F50L1G41A_OOB_SECTION_COUNT)
++		return -ERANGE;
++
++	region->offset = section * F50L1G41A_OOB_SECTION_SIZE +
++			 F50L1G41A_OOB_FREE_OFFSET;
++	region->length = F50L1G41A_OOB_FREE_SIZE;
++
++	return 0;
++}
++
++static const struct mtd_ooblayout_ops f50l1g41a_ooblayout = {
++	.ecc = f50l1g41a_ooblayout_ecc,
++	.free = f50l1g41a_ooblayout_free,
++};
++
+ static int f50l1g41lb_otp_info(struct spinand_device *spinand, size_t len,
+ 			       struct otp_info *buf, size_t *retlen, bool user)
+ {
+@@ -199,6 +237,17 @@
+ };
+ 
+ static const struct spinand_info esmt_c8_spinand_table[] = {
++	SPINAND_INFO("F50L1G41A",
++		     SPINAND_ID(SPINAND_READID_METHOD_OPCODE_ADDR, 0x21, 0x7f,
++				0x7f, 0x7f),
++		     NAND_MEMORG(1, 2048, 64, 64, 1024, 20, 1, 1, 1),
++		     NAND_ECCREQ(1, 512),
++		     SPINAND_INFO_OP_VARIANTS(&read_cache_variants,
++					      &write_cache_variants,
++					      &update_cache_variants),
++		     SPINAND_BBM_1_BYTE |
++		     SPINAND_BBM_SECOND_PAGE,
++		     SPINAND_ECCINFO(&f50l1g41a_ooblayout, NULL)),
+ 	SPINAND_INFO("F50L1G41LB",
+ 		     SPINAND_ID(SPINAND_READID_METHOD_OPCODE_ADDR, 0x01, 0x7f,
+ 				0x7f, 0x7f),
+diff --git a/drivers/mtd/nand/spi/foresee.c b/drivers/mtd/nand/spi/foresee.c
+--- a/drivers/mtd/nand/spi/foresee.c
++++ b/drivers/mtd/nand/spi/foresee.c
+@@ -11,6 +11,11 @@
+ 
+ #define SPINAND_MFR_FORESEE		0xCD
+ 
++#define F35SQB002G_STATUS_ECC_MASK		(7 << 4)
++#define F35SQB002G_STATUS_ECC_NO_BITFLIPS	(0 << 4)
++#define F35SQB002G_STATUS_ECC_1_3_BITFLIPS	(1 << 4)
++#define F35SQB002G_STATUS_ECC_UNCOR_ERROR	(7 << 4)
++
+ static SPINAND_OP_VARIANTS(read_cache_variants,
+ 		SPINAND_PAGE_READ_FROM_CACHE_1S_1S_4S_OP(0, 1, NULL, 0, 0),
+ 		SPINAND_PAGE_READ_FROM_CACHE_1S_1S_2S_OP(0, 1, NULL, 0, 0),
+@@ -70,6 +75,25 @@
+ 	return -EBADMSG;
+ }
+ 
++static int f35sqb002g_ecc_get_status(struct spinand_device *spinand, u8 status)
++{
++	switch (status & F35SQB002G_STATUS_ECC_MASK) {
++	case F35SQB002G_STATUS_ECC_NO_BITFLIPS:
++		return 0;
++
++	case F35SQB002G_STATUS_ECC_1_3_BITFLIPS:
++		return 3;
++
++	case F35SQB002G_STATUS_ECC_UNCOR_ERROR:
++		return -EBADMSG;
++
++	default: /* (2 << 4) through (6 << 4) are 4-8 corrected errors */
++		return ((status & F35SQB002G_STATUS_ECC_MASK) >> 4) + 2;
++	}
++
++	return -EINVAL;
++}
++
+ static const struct spinand_info foresee_spinand_table[] = {
+ 	SPINAND_INFO("F35SQA002G",
+ 		     SPINAND_ID(SPINAND_READID_METHOD_OPCODE_DUMMY, 0x72, 0x72),
+@@ -91,6 +115,16 @@
+ 		     SPINAND_HAS_QE_BIT,
+ 		     SPINAND_ECCINFO(&f35sqa002g_ooblayout,
+ 				     f35sqa002g_ecc_get_status)),
++	SPINAND_INFO("F35SQB002G",
++		     SPINAND_ID(SPINAND_READID_METHOD_OPCODE_DUMMY, 0x52, 0x52),
++		     NAND_MEMORG(1, 2048, 128, 64, 2048, 40, 1, 1, 1),
++		     NAND_ECCREQ(8, 512),
++		     SPINAND_INFO_OP_VARIANTS(&read_cache_variants,
++					      &write_cache_variants,
++					      &update_cache_variants),
++		     SPINAND_HAS_QE_BIT,
++		     SPINAND_ECCINFO(&f35sqa002g_ooblayout,
++				     f35sqb002g_ecc_get_status)),
+ };
+ 
+ static const struct spinand_manufacturer_ops foresee_spinand_manuf_ops = {
+diff --git a/drivers/mtd/ubi/nvmem.c b/drivers/mtd/ubi/nvmem.c
+--- a/drivers/mtd/ubi/nvmem.c
++++ b/drivers/mtd/ubi/nvmem.c
+@@ -85,7 +85,9 @@
+ 	config.owner = THIS_MODULE;
+ 	config.priv = unv;
+ 	config.reg_read = ubi_nvmem_reg_read;
+-	config.size = vi->usable_leb_size * vi->size;
++	config.size = vi->vol_type == UBI_STATIC_VOLUME ?
++		vi->used_bytes :
++		vi->usable_leb_size * vi->size;
+ 	config.word_size = 1;
+ 	config.stride = 1;
+ 	config.read_only = true;

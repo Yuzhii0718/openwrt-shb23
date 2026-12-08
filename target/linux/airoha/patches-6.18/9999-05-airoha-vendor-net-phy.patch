@@ -1,0 +1,1405 @@
+diff --git a/drivers/net/phy/Kconfig b/drivers/net/phy/Kconfig
+--- a/drivers/net/phy/Kconfig
++++ b/drivers/net/phy/Kconfig
+@@ -170,11 +170,7 @@
+ 	  AS21210PB1 that all register with the PHY ID 0x7500 0x7500
+ 	  before the firmware is loaded.
+ 
+-config AIR_EN8811H_PHY
+-	tristate "Airoha EN8811H 2.5 Gigabit PHY"
+-	select PHY_COMMON_PROPS
+-	help
+-	  Currently supports the Airoha EN8811H PHY.
++source "drivers/net/phy/airoha/Kconfig"
+ 
+ config AMD_PHY
+ 	tristate "AMD and Altima PHYs"
+diff --git a/drivers/net/phy/Makefile b/drivers/net/phy/Makefile
+--- a/drivers/net/phy/Makefile
++++ b/drivers/net/phy/Makefile
+@@ -44,7 +44,7 @@
+ 
+ obj-$(CONFIG_ADIN_PHY)		+= adin.o
+ obj-$(CONFIG_ADIN1100_PHY)	+= adin1100.o
+-obj-$(CONFIG_AIR_EN8811H_PHY)   += air_en8811h.o
++obj-y				+= airoha/
+ obj-$(CONFIG_AMD_PHY)		+= amd.o
+ obj-$(CONFIG_AMCC_QT2025_PHY)	+= qt2025.o
+ obj-$(CONFIG_AQUANTIA_PHY)	+= aquantia/
+diff --git a/drivers/net/phy/aquantia/aquantia_main.c b/drivers/net/phy/aquantia/aquantia_main.c
+--- a/drivers/net/phy/aquantia/aquantia_main.c
++++ b/drivers/net/phy/aquantia/aquantia_main.c
+@@ -706,6 +706,14 @@
+ 		if (syscfg->speed != phydev->speed)
+ 			continue;
+ 
++		/* IF_STATUS reports both XFI rates as XFI. Use the firmware's
++		 * per-speed configuration to distinguish 5GBASE-R from 10GBASE-R.
++		 */
++		if (phydev->link && phydev->autoneg == AUTONEG_ENABLE &&
++		    phydev->interface == PHY_INTERFACE_MODE_10GBASER &&
++		    syscfg->interface == PHY_INTERFACE_MODE_5GBASER)
++			phydev->interface = PHY_INTERFACE_MODE_5GBASER;
++
+ 		if (syscfg->rate_adapt == AQR_RATE_ADAPT_PAUSE)
+ 			phydev->rate_matching = RATE_MATCH_PAUSE;
+ 		else
+diff --git a/drivers/net/phy/mediatek/Kconfig b/drivers/net/phy/mediatek/Kconfig
+--- a/drivers/net/phy/mediatek/Kconfig
++++ b/drivers/net/phy/mediatek/Kconfig
+@@ -1,4 +1,16 @@
+ # SPDX-License-Identifier: GPL-2.0-only
++config AIROHA_GE_SOC_PHY
++	tristate "Airoha SoC Ethernet PHYs"
++	depends on ARCH_AIROHA || ECONET || COMPILE_TEST
++	select MTK_NET_PHYLIB
++	select PHY_PACKAGE
++	help
++	  Supports Airoha SoC built-in Gigabit Ethernet PHYs.
++
++	  Include support for built-in Ethernet PHYs which are present in
++	  the Airoha and Econet SoCs. These PHYs d will dynamically
++	  calibrate during startup.
++
+ config MEDIATEK_2P5GE_PHY
+ 	tristate "MediaTek 2.5Gb Ethernet PHYs"
+ 	depends on (ARM64 && ARCH_MEDIATEK) || COMPILE_TEST
+@@ -23,9 +35,9 @@
+ 
+ config MEDIATEK_GE_SOC_PHY
+ 	tristate "MediaTek SoC Ethernet PHYs"
+-	depends on ARM64 || COMPILE_TEST
++	depends on ARM64 || ECONET || COMPILE_TEST
+ 	depends on ARCH_AIROHA || (ARCH_MEDIATEK && NVMEM_MTK_EFUSE) || \
+-		   COMPILE_TEST
++		   ECONET || COMPILE_TEST
+ 	select MTK_NET_PHYLIB
+ 	select PHY_PACKAGE
+ 	help
+@@ -36,5 +48,8 @@
+ 	  present in the SoCs efuse and will dynamically calibrate VCM
+ 	  (common-mode voltage) during startup.
+ 
++	  Also include support for the built-in Gigabit Ethernet PHY of
++	  the EcoNet EN7528 SoC, which needs no efuse calibration data.
++
+ config MTK_NET_PHYLIB
+ 	tristate
+diff --git a/drivers/net/phy/mediatek/Makefile b/drivers/net/phy/mediatek/Makefile
+--- a/drivers/net/phy/mediatek/Makefile
++++ b/drivers/net/phy/mediatek/Makefile
+@@ -1,4 +1,5 @@
+ # SPDX-License-Identifier: GPL-2.0
++obj-$(CONFIG_AIROHA_GE_SOC_PHY)		+= airoha-ge-soc.o
+ obj-$(CONFIG_MEDIATEK_2P5GE_PHY)	+= mtk-2p5ge.o
+ obj-$(CONFIG_MEDIATEK_GE_PHY)		+= mtk-ge.o
+ obj-$(CONFIG_MEDIATEK_GE_SOC_PHY)	+= mtk-ge-soc.o
+diff --git a/drivers/net/phy/mediatek/mtk-ge-soc.c b/drivers/net/phy/mediatek/mtk-ge-soc.c
+--- a/drivers/net/phy/mediatek/mtk-ge-soc.c
++++ b/drivers/net/phy/mediatek/mtk-ge-soc.c
+@@ -11,322 +11,10 @@
+ 
+ #include "../phylib.h"
+ #include "mtk.h"
++#include "mtk-ge-soc.h"
+ 
+ #define MTK_PHY_MAX_LEDS			2
+ 
+-#define MTK_GPHY_ID_MT7981			0x03a29461
+-#define MTK_GPHY_ID_MT7988			0x03a29481
+-#define MTK_GPHY_ID_AN7581			0x03a294c1
+-#define MTK_GPHY_ID_AN7583			0xc0ff0420
+-
+-#define MTK_EXT_PAGE_ACCESS			0x1f
+-#define MTK_PHY_PAGE_STANDARD			0x0000
+-#define MTK_PHY_PAGE_EXTENDED_3			0x0003
+-
+-#define MTK_PHY_LPI_REG_14			0x14
+-#define MTK_PHY_LPI_WAKE_TIMER_1000_MASK	GENMASK(8, 0)
+-
+-#define MTK_PHY_LPI_REG_1c			0x1c
+-#define MTK_PHY_SMI_DET_ON_THRESH_MASK		GENMASK(13, 8)
+-
+-#define MTK_PHY_PAGE_EXTENDED_2A30		0x2a30
+-
+-/* Registers on Token Ring debug nodes */
+-/* ch_addr = 0x0, node_addr = 0x7, data_addr = 0x15 */
+-/* NormMseLoThresh */
+-#define NORMAL_MSE_LO_THRESH_MASK		GENMASK(15, 8)
+-
+-/* ch_addr = 0x0, node_addr = 0xf, data_addr = 0x3c */
+-/* RemAckCntLimitCtrl */
+-#define REMOTE_ACK_COUNT_LIMIT_CTRL_MASK	GENMASK(2, 1)
+-
+-/* ch_addr = 0x1, node_addr = 0xd, data_addr = 0x20 */
+-/* VcoSlicerThreshBitsHigh */
+-#define VCO_SLICER_THRESH_HIGH_MASK		GENMASK(23, 0)
+-
+-/* ch_addr = 0x1, node_addr = 0xf, data_addr = 0x0 */
+-/* DfeTailEnableVgaThresh1000 */
+-#define DFE_TAIL_EANBLE_VGA_TRHESH_1000		GENMASK(5, 1)
+-
+-/* ch_addr = 0x1, node_addr = 0xf, data_addr = 0x1 */
+-/* MrvlTrFix100Kp */
+-#define MRVL_TR_FIX_100KP_MASK			GENMASK(22, 20)
+-/* MrvlTrFix100Kf */
+-#define MRVL_TR_FIX_100KF_MASK			GENMASK(19, 17)
+-/* MrvlTrFix1000Kp */
+-#define MRVL_TR_FIX_1000KP_MASK			GENMASK(16, 14)
+-/* MrvlTrFix1000Kf */
+-#define MRVL_TR_FIX_1000KF_MASK			GENMASK(13, 11)
+-
+-/* ch_addr = 0x1, node_addr = 0xf, data_addr = 0x12 */
+-/* VgaDecRate */
+-#define VGA_DECIMATION_RATE_MASK		GENMASK(8, 5)
+-
+-/* ch_addr = 0x1, node_addr = 0xf, data_addr = 0x17 */
+-/* SlvDSPreadyTime */
+-#define SLAVE_DSP_READY_TIME_MASK		GENMASK(22, 15)
+-/* MasDSPreadyTime */
+-#define MASTER_DSP_READY_TIME_MASK		GENMASK(14, 7)
+-
+-/* ch_addr = 0x1, node_addr = 0xf, data_addr = 0x18 */
+-/* EnabRandUpdTrig */
+-#define ENABLE_RANDOM_UPDOWN_COUNTER_TRIGGER	BIT(8)
+-
+-/* ch_addr = 0x1, node_addr = 0xf, data_addr = 0x20 */
+-/* ResetSyncOffset */
+-#define RESET_SYNC_OFFSET_MASK			GENMASK(11, 8)
+-
+-/* ch_addr = 0x2, node_addr = 0xd, data_addr = 0x0 */
+-/* FfeUpdGainForceVal */
+-#define FFE_UPDATE_GAIN_FORCE_VAL_MASK		GENMASK(9, 7)
+-/* FfeUpdGainForce */
+-#define FFE_UPDATE_GAIN_FORCE			BIT(6)
+-
+-/* ch_addr = 0x2, node_addr = 0xd, data_addr = 0x3 */
+-/* TrFreeze */
+-#define TR_FREEZE_MASK				GENMASK(11, 0)
+-
+-/* ch_addr = 0x2, node_addr = 0xd, data_addr = 0x6 */
+-/* SS: Steady-state, KP: Proportional Gain */
+-/* SSTrKp100 */
+-#define SS_TR_KP100_MASK			GENMASK(21, 19)
+-/* SSTrKf100 */
+-#define SS_TR_KF100_MASK			GENMASK(18, 16)
+-/* SSTrKp1000Mas */
+-#define SS_TR_KP1000_MASTER_MASK		GENMASK(15, 13)
+-/* SSTrKf1000Mas */
+-#define SS_TR_KF1000_MASTER_MASK		GENMASK(12, 10)
+-/* SSTrKp1000Slv */
+-#define SS_TR_KP1000_SLAVE_MASK			GENMASK(9, 7)
+-/* SSTrKf1000Slv */
+-#define SS_TR_KF1000_SLAVE_MASK			GENMASK(6, 4)
+-
+-/* ch_addr = 0x2, node_addr = 0xd, data_addr = 0x8 */
+-/* clear this bit if wanna select from AFE */
+-/* Regsigdet_sel_1000 */
+-#define EEE1000_SELECT_SIGNAL_DETECTION_FROM_DFE	BIT(4)
+-
+-/* ch_addr = 0x2, node_addr = 0xd, data_addr = 0xd */
+-/* RegEEE_st2TrKf1000 */
+-#define EEE1000_STAGE2_TR_KF_MASK		GENMASK(13, 11)
+-
+-/* ch_addr = 0x2, node_addr = 0xd, data_addr = 0xf */
+-/* RegEEE_slv_waketr_timer_tar */
+-#define SLAVE_WAKETR_TIMER_MASK			GENMASK(20, 11)
+-/* RegEEE_slv_remtx_timer_tar */
+-#define SLAVE_REMTX_TIMER_MASK			GENMASK(10, 1)
+-
+-/* ch_addr = 0x2, node_addr = 0xd, data_addr = 0x10 */
+-/* RegEEE_slv_wake_int_timer_tar */
+-#define SLAVE_WAKEINT_TIMER_MASK		GENMASK(10, 1)
+-
+-/* ch_addr = 0x2, node_addr = 0xd, data_addr = 0x14 */
+-/* RegEEE_trfreeze_timer2 */
+-#define TR_FREEZE_TIMER2_MASK			GENMASK(9, 0)
+-
+-/* ch_addr = 0x2, node_addr = 0xd, data_addr = 0x1c */
+-/* RegEEE100Stg1_tar */
+-#define EEE100_LPSYNC_STAGE1_UPDATE_TIMER_MASK	GENMASK(8, 0)
+-
+-/* ch_addr = 0x2, node_addr = 0xd, data_addr = 0x25 */
+-/* REGEEE_wake_slv_tr_wait_dfesigdet_en */
+-#define WAKE_SLAVE_TR_WAIT_DFE_DETECTION_EN	BIT(11)
+-
+-#define ANALOG_INTERNAL_OPERATION_MAX_US	20
+-#define TXRESERVE_MIN				0
+-#define TXRESERVE_MAX				7
+-
+-#define MTK_PHY_ANARG_RG			0x10
+-#define   MTK_PHY_TCLKOFFSET_MASK		GENMASK(12, 8)
+-
+-/* Registers on MDIO_MMD_VEND1 */
+-#define MTK_PHY_TXVLD_DA_RG			0x12
+-#define   MTK_PHY_DA_TX_I2MPB_A_GBE_MASK	GENMASK(15, 10)
+-#define   MTK_PHY_DA_TX_I2MPB_A_TBT_MASK	GENMASK(5, 0)
+-
+-#define MTK_PHY_TX_I2MPB_TEST_MODE_A2		0x16
+-#define   MTK_PHY_DA_TX_I2MPB_A_HBT_MASK	GENMASK(15, 10)
+-#define   MTK_PHY_DA_TX_I2MPB_A_TST_MASK	GENMASK(5, 0)
+-
+-#define MTK_PHY_TX_I2MPB_TEST_MODE_B1		0x17
+-#define   MTK_PHY_DA_TX_I2MPB_B_GBE_MASK	GENMASK(13, 8)
+-#define   MTK_PHY_DA_TX_I2MPB_B_TBT_MASK	GENMASK(5, 0)
+-
+-#define MTK_PHY_TX_I2MPB_TEST_MODE_B2		0x18
+-#define   MTK_PHY_DA_TX_I2MPB_B_HBT_MASK	GENMASK(13, 8)
+-#define   MTK_PHY_DA_TX_I2MPB_B_TST_MASK	GENMASK(5, 0)
+-
+-#define MTK_PHY_TX_I2MPB_TEST_MODE_C1		0x19
+-#define   MTK_PHY_DA_TX_I2MPB_C_GBE_MASK	GENMASK(13, 8)
+-#define   MTK_PHY_DA_TX_I2MPB_C_TBT_MASK	GENMASK(5, 0)
+-
+-#define MTK_PHY_TX_I2MPB_TEST_MODE_C2		0x20
+-#define   MTK_PHY_DA_TX_I2MPB_C_HBT_MASK	GENMASK(13, 8)
+-#define   MTK_PHY_DA_TX_I2MPB_C_TST_MASK	GENMASK(5, 0)
+-
+-#define MTK_PHY_TX_I2MPB_TEST_MODE_D1		0x21
+-#define   MTK_PHY_DA_TX_I2MPB_D_GBE_MASK	GENMASK(13, 8)
+-#define   MTK_PHY_DA_TX_I2MPB_D_TBT_MASK	GENMASK(5, 0)
+-
+-#define MTK_PHY_TX_I2MPB_TEST_MODE_D2		0x22
+-#define   MTK_PHY_DA_TX_I2MPB_D_HBT_MASK	GENMASK(13, 8)
+-#define   MTK_PHY_DA_TX_I2MPB_D_TST_MASK	GENMASK(5, 0)
+-
+-#define MTK_PHY_RXADC_CTRL_RG7			0xc6
+-#define   MTK_PHY_DA_AD_BUF_BIAS_LP_MASK	GENMASK(9, 8)
+-
+-#define MTK_PHY_RXADC_CTRL_RG9			0xc8
+-#define   MTK_PHY_DA_RX_PSBN_TBT_MASK		GENMASK(14, 12)
+-#define   MTK_PHY_DA_RX_PSBN_HBT_MASK		GENMASK(10, 8)
+-#define   MTK_PHY_DA_RX_PSBN_GBE_MASK		GENMASK(6, 4)
+-#define   MTK_PHY_DA_RX_PSBN_LP_MASK		GENMASK(2, 0)
+-
+-#define MTK_PHY_LDO_OUTPUT_V			0xd7
+-
+-#define MTK_PHY_RG_ANA_CAL_RG0			0xdb
+-#define   MTK_PHY_RG_CAL_CKINV			BIT(12)
+-#define   MTK_PHY_RG_ANA_CALEN			BIT(8)
+-#define   MTK_PHY_RG_ZCALEN_A			BIT(0)
+-
+-#define MTK_PHY_RG_ANA_CAL_RG1			0xdc
+-#define   MTK_PHY_RG_ZCALEN_B			BIT(12)
+-#define   MTK_PHY_RG_ZCALEN_C			BIT(8)
+-#define   MTK_PHY_RG_ZCALEN_D			BIT(4)
+-#define   MTK_PHY_RG_TXVOS_CALEN		BIT(0)
+-
+-#define MTK_PHY_RG_ANA_CAL_RG5			0xe0
+-#define   MTK_PHY_RG_REXT_TRIM_MASK		GENMASK(13, 8)
+-
+-#define MTK_PHY_RG_TX_FILTER			0xfe
+-
+-#define MTK_PHY_RG_LPI_PCS_DSP_CTRL_REG120	0x120
+-#define   MTK_PHY_LPI_SIG_EN_LO_THRESH1000_MASK	GENMASK(12, 8)
+-#define   MTK_PHY_LPI_SIG_EN_HI_THRESH1000_MASK	GENMASK(4, 0)
+-
+-#define MTK_PHY_RG_LPI_PCS_DSP_CTRL_REG122	0x122
+-#define   MTK_PHY_LPI_NORM_MSE_HI_THRESH1000_MASK	GENMASK(7, 0)
+-
+-#define MTK_PHY_RG_TESTMUX_ADC_CTRL		0x144
+-#define   MTK_PHY_RG_TXEN_DIG_MASK		GENMASK(5, 5)
+-
+-#define MTK_PHY_RG_CR_TX_AMP_OFFSET_A_B		0x172
+-#define   MTK_PHY_CR_TX_AMP_OFFSET_A_MASK	GENMASK(13, 8)
+-#define   MTK_PHY_CR_TX_AMP_OFFSET_B_MASK	GENMASK(6, 0)
+-
+-#define MTK_PHY_RG_CR_TX_AMP_OFFSET_C_D		0x173
+-#define   MTK_PHY_CR_TX_AMP_OFFSET_C_MASK	GENMASK(13, 8)
+-#define   MTK_PHY_CR_TX_AMP_OFFSET_D_MASK	GENMASK(6, 0)
+-
+-#define MTK_PHY_RG_AD_CAL_COMP			0x17a
+-#define   MTK_PHY_AD_CAL_COMP_OUT_MASK		GENMASK(8, 8)
+-
+-#define MTK_PHY_RG_AD_CAL_CLK			0x17b
+-#define   MTK_PHY_DA_CAL_CLK			BIT(0)
+-
+-#define MTK_PHY_RG_AD_CALIN			0x17c
+-#define   MTK_PHY_DA_CALIN_FLAG			BIT(0)
+-
+-#define MTK_PHY_RG_DASN_DAC_IN0_A		0x17d
+-#define   MTK_PHY_DASN_DAC_IN0_A_MASK		GENMASK(9, 0)
+-
+-#define MTK_PHY_RG_DASN_DAC_IN0_B		0x17e
+-#define   MTK_PHY_DASN_DAC_IN0_B_MASK		GENMASK(9, 0)
+-
+-#define MTK_PHY_RG_DASN_DAC_IN0_C		0x17f
+-#define   MTK_PHY_DASN_DAC_IN0_C_MASK		GENMASK(9, 0)
+-
+-#define MTK_PHY_RG_DASN_DAC_IN0_D		0x180
+-#define   MTK_PHY_DASN_DAC_IN0_D_MASK		GENMASK(9, 0)
+-
+-#define MTK_PHY_RG_DASN_DAC_IN1_A		0x181
+-#define   MTK_PHY_DASN_DAC_IN1_A_MASK		GENMASK(9, 0)
+-
+-#define MTK_PHY_RG_DASN_DAC_IN1_B		0x182
+-#define   MTK_PHY_DASN_DAC_IN1_B_MASK		GENMASK(9, 0)
+-
+-#define MTK_PHY_RG_DASN_DAC_IN1_C		0x183
+-#define   MTK_PHY_DASN_DAC_IN1_C_MASK		GENMASK(9, 0)
+-
+-#define MTK_PHY_RG_DASN_DAC_IN1_D		0x184
+-#define   MTK_PHY_DASN_DAC_IN1_D_MASK		GENMASK(9, 0)
+-
+-#define MTK_PHY_RG_DEV1E_REG19b			0x19b
+-#define   MTK_PHY_BYPASS_DSP_LPI_READY		BIT(8)
+-
+-#define MTK_PHY_RG_LP_IIR2_K1_L			0x22a
+-#define MTK_PHY_RG_LP_IIR2_K1_U			0x22b
+-#define MTK_PHY_RG_LP_IIR2_K2_L			0x22c
+-#define MTK_PHY_RG_LP_IIR2_K2_U			0x22d
+-#define MTK_PHY_RG_LP_IIR2_K3_L			0x22e
+-#define MTK_PHY_RG_LP_IIR2_K3_U			0x22f
+-#define MTK_PHY_RG_LP_IIR2_K4_L			0x230
+-#define MTK_PHY_RG_LP_IIR2_K4_U			0x231
+-#define MTK_PHY_RG_LP_IIR2_K5_L			0x232
+-#define MTK_PHY_RG_LP_IIR2_K5_U			0x233
+-
+-#define MTK_PHY_RG_DEV1E_REG234			0x234
+-#define   MTK_PHY_TR_OPEN_LOOP_EN_MASK		GENMASK(0, 0)
+-#define   MTK_PHY_LPF_X_AVERAGE_MASK		GENMASK(7, 4)
+-#define   MTK_PHY_TR_LP_IIR_EEE_EN		BIT(12)
+-
+-#define MTK_PHY_RG_LPF_CNT_VAL			0x235
+-
+-#define MTK_PHY_RG_DEV1E_REG238			0x238
+-#define   MTK_PHY_LPI_SLV_SEND_TX_TIMER_MASK	GENMASK(8, 0)
+-#define   MTK_PHY_LPI_SLV_SEND_TX_EN		BIT(12)
+-
+-#define MTK_PHY_RG_DEV1E_REG239			0x239
+-#define   MTK_PHY_LPI_SEND_LOC_TIMER_MASK	GENMASK(8, 0)
+-#define   MTK_PHY_LPI_TXPCS_LOC_RCV		BIT(12)
+-
+-#define MTK_PHY_RG_DEV1E_REG27C			0x27c
+-#define   MTK_PHY_VGASTATE_FFE_THR_ST1_MASK	GENMASK(12, 8)
+-#define MTK_PHY_RG_DEV1E_REG27D			0x27d
+-#define   MTK_PHY_VGASTATE_FFE_THR_ST2_MASK	GENMASK(4, 0)
+-
+-#define MTK_PHY_RG_DEV1E_REG2C7			0x2c7
+-#define   MTK_PHY_MAX_GAIN_MASK			GENMASK(4, 0)
+-#define   MTK_PHY_MIN_GAIN_MASK			GENMASK(12, 8)
+-
+-#define MTK_PHY_RG_DEV1E_REG2D1			0x2d1
+-#define   MTK_PHY_VCO_SLICER_THRESH_BITS_HIGH_EEE_MASK	GENMASK(7, 0)
+-#define   MTK_PHY_LPI_SKIP_SD_SLV_TR		BIT(8)
+-#define   MTK_PHY_LPI_TR_READY			BIT(9)
+-#define   MTK_PHY_LPI_VCO_EEE_STG0_EN		BIT(10)
+-
+-#define MTK_PHY_RG_DEV1E_REG323			0x323
+-#define   MTK_PHY_EEE_WAKE_MAS_INT_DC		BIT(0)
+-#define   MTK_PHY_EEE_WAKE_SLV_INT_DC		BIT(4)
+-
+-#define MTK_PHY_RG_DEV1E_REG324			0x324
+-#define   MTK_PHY_SMI_DETCNT_MAX_MASK		GENMASK(5, 0)
+-#define   MTK_PHY_SMI_DET_MAX_EN		BIT(8)
+-
+-#define MTK_PHY_RG_DEV1E_REG326			0x326
+-#define   MTK_PHY_LPI_MODE_SD_ON		BIT(0)
+-#define   MTK_PHY_RESET_RANDUPD_CNT		BIT(1)
+-#define   MTK_PHY_TREC_UPDATE_ENAB_CLR		BIT(2)
+-#define   MTK_PHY_LPI_QUIT_WAIT_DFE_SIG_DET_OFF	BIT(4)
+-#define   MTK_PHY_TR_READY_SKIP_AFE_WAKEUP	BIT(5)
+-
+-#define MTK_PHY_LDO_PUMP_EN_PAIRAB		0x502
+-#define MTK_PHY_LDO_PUMP_EN_PAIRCD		0x503
+-
+-#define MTK_PHY_DA_TX_R50_PAIR_A		0x53d
+-#define MTK_PHY_DA_TX_R50_PAIR_B		0x53e
+-#define MTK_PHY_DA_TX_R50_PAIR_C		0x53f
+-#define MTK_PHY_DA_TX_R50_PAIR_D		0x540
+-
+-/* Registers on MDIO_MMD_VEND2 */
+-#define MTK_PHY_LED1_DEFAULT_POLARITIES		BIT(1)
+-
+-#define MTK_PHY_RG_BG_RASEL			0x115
+-#define   MTK_PHY_RG_BG_RASEL_MASK		GENMASK(2, 0)
+-
+-/* 'boottrap' register reflecting the configuration of the 4 PHY LEDs */
+-#define RG_GPIO_MISC_TPBANK0			0x6f0
+-#define   RG_GPIO_MISC_TPBANK0_BOOTMODE		GENMASK(11, 8)
+-
+ /* These macro privides efuse parsing for internal phy. */
+ #define EFS_DA_TX_I2MPB_A(x)			(((x) >> 0) & GENMASK(5, 0))
+ #define EFS_DA_TX_I2MPB_B(x)			(((x) >> 6) & GENMASK(5, 0))
+@@ -346,32 +34,6 @@
+ #define EFS_RG_BG_RASEL(x)			(((x) >> 4) & GENMASK(2, 0))
+ #define EFS_RG_REXT_TRIM(x)			(((x) >> 7) & GENMASK(5, 0))
+ 
+-enum {
+-	NO_PAIR,
+-	PAIR_A,
+-	PAIR_B,
+-	PAIR_C,
+-	PAIR_D,
+-};
+-
+-enum calibration_mode {
+-	EFUSE_K,
+-	SW_K
+-};
+-
+-enum CAL_ITEM {
+-	REXT,
+-	TX_OFFSET,
+-	TX_AMP,
+-	TX_R50,
+-	TX_VCM
+-};
+-
+-enum CAL_MODE {
+-	EFUSE_M,
+-	SW_M
+-};
+-
+ struct mtk_socphy_shared {
+ 	u32			boottrap;
+ 	struct mtk_socphy_priv	priv[4];
+@@ -386,30 +48,12 @@
+ static int cal_cycle(struct phy_device *phydev, int devad,
+ 		     u32 regnum, u16 mask, u16 cal_val)
+ {
+-	int reg_val;
+ 	int ret;
+ 
+ 	phy_modify_mmd(phydev, devad, regnum,
+ 		       mask, cal_val);
+-	phy_set_bits_mmd(phydev, MDIO_MMD_VEND1, MTK_PHY_RG_AD_CALIN,
+-			 MTK_PHY_DA_CALIN_FLAG);
+ 
+-	ret = phy_read_mmd_poll_timeout(phydev, MDIO_MMD_VEND1,
+-					MTK_PHY_RG_AD_CAL_CLK, reg_val,
+-					reg_val & MTK_PHY_DA_CAL_CLK, 500,
+-					ANALOG_INTERNAL_OPERATION_MAX_US,
+-					false);
+-	if (ret) {
+-		phydev_err(phydev, "Calibration cycle timeout\n");
+-		return ret;
+-	}
+-
+-	phy_clear_bits_mmd(phydev, MDIO_MMD_VEND1, MTK_PHY_RG_AD_CALIN,
+-			   MTK_PHY_DA_CALIN_FLAG);
+-	ret = phy_read_mmd(phydev, MDIO_MMD_VEND1, MTK_PHY_RG_AD_CAL_COMP);
+-	if (ret < 0)
+-		return ret;
+-	ret = FIELD_GET(MTK_PHY_AD_CAL_COMP_OUT_MASK, ret);
++	ret = mtk_cal_cycle_wait(phydev);
+ 	phydev_dbg(phydev, "cal_val: 0x%x, ret: %d\n", cal_val, ret);
+ 
+ 	return ret;
+@@ -1215,73 +859,6 @@
+ 	return mt798x_phy_calibration(phydev);
+ }
+ 
+-static int mt798x_phy_led_blink_set(struct phy_device *phydev, u8 index,
+-				    unsigned long *delay_on,
+-				    unsigned long *delay_off)
+-{
+-	bool blinking = false;
+-	int err;
+-
+-	err = mtk_phy_led_num_dly_cfg(index, delay_on, delay_off, &blinking);
+-	if (err < 0)
+-		return err;
+-
+-	err = mtk_phy_hw_led_blink_set(phydev, index, blinking);
+-	if (err)
+-		return err;
+-
+-	return mtk_phy_hw_led_on_set(phydev, index, MTK_GPHY_LED_ON_MASK,
+-				     false);
+-}
+-
+-static int mt798x_phy_led_brightness_set(struct phy_device *phydev,
+-					 u8 index, enum led_brightness value)
+-{
+-	int err;
+-
+-	err = mtk_phy_hw_led_blink_set(phydev, index, false);
+-	if (err)
+-		return err;
+-
+-	return mtk_phy_hw_led_on_set(phydev, index, MTK_GPHY_LED_ON_MASK,
+-				     (value != LED_OFF));
+-}
+-
+-static const unsigned long supported_triggers =
+-	BIT(TRIGGER_NETDEV_FULL_DUPLEX) |
+-	BIT(TRIGGER_NETDEV_HALF_DUPLEX) |
+-	BIT(TRIGGER_NETDEV_LINK)        |
+-	BIT(TRIGGER_NETDEV_LINK_10)     |
+-	BIT(TRIGGER_NETDEV_LINK_100)    |
+-	BIT(TRIGGER_NETDEV_LINK_1000)   |
+-	BIT(TRIGGER_NETDEV_RX)          |
+-	BIT(TRIGGER_NETDEV_TX);
+-
+-static int mt798x_phy_led_hw_is_supported(struct phy_device *phydev, u8 index,
+-					  unsigned long rules)
+-{
+-	return mtk_phy_led_hw_is_supported(phydev, index, rules,
+-					   supported_triggers);
+-}
+-
+-static int mt798x_phy_led_hw_control_get(struct phy_device *phydev, u8 index,
+-					 unsigned long *rules)
+-{
+-	return mtk_phy_led_hw_ctrl_get(phydev, index, rules,
+-				       MTK_GPHY_LED_ON_SET,
+-				       MTK_GPHY_LED_RX_BLINK_SET,
+-				       MTK_GPHY_LED_TX_BLINK_SET);
+-};
+-
+-static int mt798x_phy_led_hw_control_set(struct phy_device *phydev, u8 index,
+-					 unsigned long rules)
+-{
+-	return mtk_phy_led_hw_ctrl_set(phydev, index, rules,
+-				       MTK_GPHY_LED_ON_SET,
+-				       MTK_GPHY_LED_RX_BLINK_SET,
+-				       MTK_GPHY_LED_TX_BLINK_SET);
+-};
+-
+ static bool mt7988_phy_led_get_polarity(struct phy_device *phydev, int led_num)
+ {
+ 	struct mtk_socphy_shared *priv = phy_package_get_priv(phydev);
+@@ -1418,7 +995,7 @@
+ 	return mt798x_phy_calibration(phydev);
+ }
+ 
+-static int an7581_phy_probe(struct phy_device *phydev)
++static int en7528_phy_probe(struct phy_device *phydev)
+ {
+ 	struct mtk_socphy_priv *priv;
+ 	struct pinctrl *pinctrl;
+@@ -1438,7 +1015,7 @@
+ 	return 0;
+ }
+ 
+-static int an7581_phy_led_polarity_set(struct phy_device *phydev, int index,
++static int en7528_phy_led_polarity_set(struct phy_device *phydev, int index,
+ 				       unsigned long modes)
+ {
+ 	u16 val = 0;
+@@ -1464,10 +1041,30 @@
+ 			      MTK_PHY_LED_ON_POLARITY, val);
+ }
+ 
+-static int an7583_phy_config_init(struct phy_device *phydev)
++static int en7528_phy_config_init(struct phy_device *phydev)
+ {
+-	/* BMCR_PDOWN is enabled by default */
+-	return phy_clear_bits(phydev, MII_BMCR, BMCR_PDOWN);
++	/* The LED controller of the EN7528 powers up with its external
++	 * control disabled, leaving the LED pins dark regardless of what is
++	 * programmed into the LED control registers. Hand the pins over to
++	 * the LED control registers the same way the air_en8811h driver
++	 * does; the mode field of this register is already set out of reset.
++	 */
++	return phy_set_bits_mmd(phydev, MDIO_MMD_VEND2, MTK_PHY_LED_BCR,
++				MTK_PHY_LED_BCR_CLK_EN |
++				MTK_PHY_LED_BCR_EXT_CTRL);
++}
++
++/* EN751627's five internal GPHYs report the same ID as MT7988.
++ * Reject them here even if the MediaTek module probes first.
++ */
++static int mt7988_phy_match(struct phy_device *phydev,
++			    const struct phy_driver *phydrv)
++{
++	if (!genphy_match_phy_device(phydev, phydrv))
++		return 0;
++
++	return !(of_machine_is_compatible("econet,en751627") &&
++		 phydev->mdio.addr >= 8 && phydev->mdio.addr <= 12);
+ }
+ 
+ static struct phy_driver mtk_socphy_driver[] = {
+@@ -1491,6 +1088,7 @@
+ 	{
+ 		PHY_ID_MATCH_EXACT(MTK_GPHY_ID_MT7988),
+ 		.name		= "MediaTek MT7988 PHY",
++		.match_phy_device = mt7988_phy_match,
+ 		.config_init	= mt798x_phy_config_init,
+ 		.config_intr	= genphy_no_config_intr,
+ 		.handle_interrupt = genphy_handle_interrupt_no_ack,
+@@ -1506,29 +1104,16 @@
+ 		.led_hw_control_get = mt798x_phy_led_hw_control_get,
+ 	},
+ 	{
+-		PHY_ID_MATCH_EXACT(MTK_GPHY_ID_AN7581),
+-		.name		= "Airoha AN7581 PHY",
+-		.config_intr	= genphy_no_config_intr,
+-		.handle_interrupt = genphy_handle_interrupt_no_ack,
+-		.probe		= an7581_phy_probe,
+-		.led_blink_set	= mt798x_phy_led_blink_set,
+-		.led_brightness_set = mt798x_phy_led_brightness_set,
+-		.led_hw_is_supported = mt798x_phy_led_hw_is_supported,
+-		.led_hw_control_set = mt798x_phy_led_hw_control_set,
+-		.led_hw_control_get = mt798x_phy_led_hw_control_get,
+-		.led_polarity_set = an7581_phy_led_polarity_set,
+-	},
+-	{
+-		PHY_ID_MATCH_EXACT(MTK_GPHY_ID_AN7583),
+-		.name		= "Airoha AN7583 PHY",
+-		.config_init	= an7583_phy_config_init,
+-		.probe		= an7581_phy_probe,
++		PHY_ID_MATCH_EXACT(MTK_GPHY_ID_EN7528),
++		.name		= "EcoNet EN7528 PHY",
++		.config_init	= en7528_phy_config_init,
++		.probe		= en7528_phy_probe,
+ 		.led_blink_set	= mt798x_phy_led_blink_set,
+ 		.led_brightness_set = mt798x_phy_led_brightness_set,
+ 		.led_hw_is_supported = mt798x_phy_led_hw_is_supported,
+ 		.led_hw_control_set = mt798x_phy_led_hw_control_set,
+ 		.led_hw_control_get = mt798x_phy_led_hw_control_get,
+-		.led_polarity_set = an7581_phy_led_polarity_set,
++		.led_polarity_set = en7528_phy_led_polarity_set,
+ 	},
+ };
+ 
+@@ -1537,8 +1122,7 @@
+ static const struct mdio_device_id __maybe_unused mtk_socphy_tbl[] = {
+ 	{ PHY_ID_MATCH_EXACT(MTK_GPHY_ID_MT7981) },
+ 	{ PHY_ID_MATCH_EXACT(MTK_GPHY_ID_MT7988) },
+-	{ PHY_ID_MATCH_EXACT(MTK_GPHY_ID_AN7581) },
+-	{ PHY_ID_MATCH_EXACT(MTK_GPHY_ID_AN7583) },
++	{ PHY_ID_MATCH_EXACT(MTK_GPHY_ID_EN7528) },
+ 	{ }
+ };
+ 
+diff --git a/drivers/net/phy/mediatek/mtk-ge.c b/drivers/net/phy/mediatek/mtk-ge.c
+--- a/drivers/net/phy/mediatek/mtk-ge.c
++++ b/drivers/net/phy/mediatek/mtk-ge.c
+@@ -1,14 +1,30 @@
+ // SPDX-License-Identifier: GPL-2.0+
+ #include <linux/of.h>
+ #include <linux/bitfield.h>
++#include <linux/mdio.h>
+ #include <linux/module.h>
+ #include <linux/phy.h>
++#include <linux/slab.h>
+ 
+ #include "mtk.h"
+ 
+ #define MTK_GPHY_ID_MT7530		0x03a29412
+ #define MTK_GPHY_ID_MT7531		0x03a29441
+ 
++/* MT7530 switch-global LED GPIO registers. */
++#define MT7530_SW_LED_EN		0x7d00
++#define MT7530_SW_LED_IO_MODE		0x7d04
++#define MT7530_SW_LED_GPIO_DIR		0x7d10
++#define MT7530_SW_LED_GPIO_OE		0x7d14
++#define MT7530_SW_LED_GPIO_DATA		0x7d18
++
++#define MT7530_PHY_NUM_PORTS		5
++#define MT7530_PHY_NUM_LEDS		2
++
++/* mtk_socphy_priv::led_state uses LED0 bits 0..2 and LED1 bits 16..18. */
++#define MT7530_LED_STATE_ACTIVE_LOW	3
++#define MT7530_LED_STATE_GPIO_MODE	4
++
+ #define MTK_PHY_PAGE_EXTENDED_2			0x0002
+ #define MTK_PHY_PAGE_EXTENDED_3			0x0003
+ #define MTK_PHY_RG_LPI_PCS_DSP_CTRL_REG11	0x11
+@@ -63,8 +79,342 @@
+ 		       FIELD_PREP(MTK_MCC_NEARECHO_OFFSET_MASK, 0x3));
+ }
+ 
++static unsigned int mt7530_phy_led_state_bit(u8 index, unsigned int state)
++{
++	return state + (index ? 16 : 0);
++}
++
++static u32 mt7530_phy_led_switch_bit(struct phy_device *phydev, u8 index)
++{
++	if (phydev->mdio.addr >= MT7530_PHY_NUM_PORTS ||
++	    index >= MT7530_PHY_NUM_LEDS)
++		return 0;
++
++	return BIT(phydev->mdio.addr * 4 + index);
++}
++
++/* The PHY's MDIO bus is parented by the MDIO device for the MT7530 switch. */
++static struct mdio_device *
++mt7530_phy_switch_mdiodev(struct phy_device *phydev)
++{
++	struct device *parent = phydev->mdio.bus->parent;
++
++	if (!parent)
++		return NULL;
++
++	return to_mdio_device(parent);
++}
++
++static int mt7530_phy_switch_read(struct phy_device *phydev, u32 reg,
++				  u32 *val)
++{
++	struct mdio_device *sw = mt7530_phy_switch_mdiodev(phydev);
++	struct mii_bus *bus;
++	u16 page, r;
++	int lo, hi, ret;
++
++	if (!sw || !sw->bus)
++		return -ENODEV;
++
++	bus = sw->bus;
++	if (!bus->read || !bus->write)
++		return -EOPNOTSUPP;
++
++	page = (reg >> 6) & 0x3ff;
++	r = (reg >> 2) & 0xf;
++	mutex_lock_nested(&bus->mdio_lock, MDIO_MUTEX_NESTED);
++
++	ret = bus->write(bus, sw->addr, 0x1f, page);
++	if (ret < 0)
++		goto out;
++	lo = bus->read(bus, sw->addr, r);
++	if (lo < 0) {
++		ret = lo;
++		goto out;
++	}
++	hi = bus->read(bus, sw->addr, 0x10);
++	if (hi < 0) {
++		ret = hi;
++		goto out;
++	}
++
++	*val = ((u32)(u16)hi << 16) | (u16)lo;
++	ret = 0;
++out:
++	mutex_unlock(&bus->mdio_lock);
++	return ret;
++}
++
++static int mt7530_phy_switch_rmw(struct phy_device *phydev, u32 reg,
++				 u32 mask, u32 set)
++{
++	struct mdio_device *sw = mt7530_phy_switch_mdiodev(phydev);
++	struct mii_bus *bus;
++	u16 page, r;
++	u32 val;
++	int lo, hi, ret;
++
++	if (!sw || !sw->bus)
++		return -ENODEV;
++
++	bus = sw->bus;
++	if (!bus->read || !bus->write)
++		return -EOPNOTSUPP;
++
++	page = (reg >> 6) & 0x3ff;
++	r = (reg >> 2) & 0xf;
++	mutex_lock_nested(&bus->mdio_lock, MDIO_MUTEX_NESTED);
++
++	ret = bus->write(bus, sw->addr, 0x1f, page);
++	if (ret < 0)
++		goto out;
++	lo = bus->read(bus, sw->addr, r);
++	if (lo < 0) {
++		ret = lo;
++		goto out;
++	}
++	hi = bus->read(bus, sw->addr, 0x10);
++	if (hi < 0) {
++		ret = hi;
++		goto out;
++	}
++
++	val = ((u32)(u16)hi << 16) | (u16)lo;
++	val = (val & ~mask) | set;
++	ret = bus->write(bus, sw->addr, r, val & 0xffff);
++	if (ret < 0)
++		goto out;
++	ret = bus->write(bus, sw->addr, 0x10, val >> 16);
++out:
++	mutex_unlock(&bus->mdio_lock);
++	return ret;
++}
++
++static int mt7530_phy_led_set_gpio(struct phy_device *phydev, u8 index,
++				   bool on)
++{
++	struct mtk_socphy_priv *priv = phydev->priv;
++	unsigned int gpio_state, polarity_state;
++	u32 bit;
++	bool level;
++	int ret;
++
++	bit = mt7530_phy_led_switch_bit(phydev, index);
++	if (!bit)
++		return -EINVAL;
++	gpio_state = mt7530_phy_led_state_bit(index, MT7530_LED_STATE_GPIO_MODE);
++	polarity_state = mt7530_phy_led_state_bit(index,
++					       MT7530_LED_STATE_ACTIVE_LOW);
++	level = on;
++	if (test_bit(polarity_state, &priv->led_state))
++		level = !level;
++
++	if (test_bit(gpio_state, &priv->led_state))
++		return mt7530_phy_switch_rmw(phydev, MT7530_SW_LED_GPIO_DATA,
++					     bit, level ? bit : 0);
++
++	ret = mt7530_phy_switch_rmw(phydev, MT7530_SW_LED_GPIO_DATA,
++				    bit, level ? bit : 0);
++	if (ret)
++		return ret;
++	ret = mt7530_phy_switch_rmw(phydev, MT7530_SW_LED_GPIO_DIR, bit, bit);
++	if (ret)
++		return ret;
++	ret = mt7530_phy_switch_rmw(phydev, MT7530_SW_LED_GPIO_OE, bit, bit);
++	if (ret)
++		return ret;
++	ret = mt7530_phy_switch_rmw(phydev, MT7530_SW_LED_EN, bit, bit);
++	if (ret)
++		return ret;
++	ret = mt7530_phy_switch_rmw(phydev, MT7530_SW_LED_IO_MODE, bit, 0);
++	if (ret)
++		return ret;
++	set_bit(gpio_state, &priv->led_state);
++	return 0;
++}
++
++static int mt7530_phy_led_set_phy_mode(struct phy_device *phydev, u8 index)
++{
++	struct mtk_socphy_priv *priv = phydev->priv;
++	unsigned int gpio_state;
++	u32 bit;
++	int ret;
++
++	bit = mt7530_phy_led_switch_bit(phydev, index);
++	if (!bit)
++		return -EINVAL;
++	gpio_state = mt7530_phy_led_state_bit(index, MT7530_LED_STATE_GPIO_MODE);
++	ret = mt7530_phy_switch_rmw(phydev, MT7530_SW_LED_EN, bit, bit);
++	if (ret)
++		return ret;
++	ret = mt7530_phy_switch_rmw(phydev, MT7530_SW_LED_IO_MODE, bit, bit);
++	if (ret)
++		return ret;
++	ret = mt7530_phy_switch_rmw(phydev, MT7530_SW_LED_GPIO_OE, bit, 0);
++	if (ret)
++		return ret;
++	ret = mt7530_phy_switch_rmw(phydev, MT7530_SW_LED_GPIO_DIR, bit, 0);
++	if (ret)
++		return ret;
++	clear_bit(gpio_state, &priv->led_state);
++	return 0;
++}
++
++static int mt7530_phy_led_brightness_set(struct phy_device *phydev, u8 index,
++					 enum led_brightness value)
++{
++	return mt7530_phy_led_set_gpio(phydev, index, value != LED_OFF);
++}
++
++static const unsigned long mt7530_supported_led_triggers =
++	BIT(TRIGGER_NETDEV_FULL_DUPLEX) |
++	BIT(TRIGGER_NETDEV_HALF_DUPLEX) |
++	BIT(TRIGGER_NETDEV_LINK) |
++	BIT(TRIGGER_NETDEV_LINK_10) |
++	BIT(TRIGGER_NETDEV_LINK_100) |
++	BIT(TRIGGER_NETDEV_LINK_1000) |
++	BIT(TRIGGER_NETDEV_RX) |
++	BIT(TRIGGER_NETDEV_TX);
++
++static int mt7530_phy_led_hw_is_supported(struct phy_device *phydev, u8 index,
++					  unsigned long rules)
++{
++	return mtk_phy_led_hw_is_supported(phydev, index, rules,
++					   mt7530_supported_led_triggers);
++}
++
++static int mt7530_phy_led_hw_control_get(struct phy_device *phydev, u8 index,
++					 unsigned long *rules)
++{
++	struct mtk_socphy_priv *priv = phydev->priv;
++	unsigned int gpio_state;
++	u32 bit, mode;
++	int ret;
++
++	bit = mt7530_phy_led_switch_bit(phydev, index);
++	if (!bit)
++		return -EINVAL;
++	ret = mt7530_phy_switch_read(phydev, MT7530_SW_LED_IO_MODE, &mode);
++	if (ret)
++		return ret;
++	gpio_state = mt7530_phy_led_state_bit(index, MT7530_LED_STATE_GPIO_MODE);
++	if (!(mode & bit)) {
++		set_bit(gpio_state, &priv->led_state);
++		if (rules)
++			*rules = 0;
++		return 0;
++	}
++	clear_bit(gpio_state, &priv->led_state);
++	return mtk_phy_led_hw_ctrl_get(phydev, index, rules,
++				       MTK_GPHY_LED_ON_SET,
++				       MTK_GPHY_LED_RX_BLINK_SET,
++				       MTK_GPHY_LED_TX_BLINK_SET);
++}
++
++static int mt7530_phy_led_hw_control_set(struct phy_device *phydev, u8 index,
++					 unsigned long rules)
++{
++	u32 reg;
++	int ret;
++
++	if (index >= MT7530_PHY_NUM_LEDS)
++		return -EINVAL;
++	reg = index ? MTK_PHY_LED1_ON_CTRL : MTK_PHY_LED0_ON_CTRL;
++	ret = phy_clear_bits_mmd(phydev, MDIO_MMD_VEND2, reg,
++				 MTK_PHY_LED_ON_FORCE_ON);
++	if (ret)
++		return ret;
++	ret = mtk_phy_led_hw_ctrl_set(phydev, index, rules,
++				      MTK_GPHY_LED_ON_SET,
++				      MTK_GPHY_LED_RX_BLINK_SET,
++				      MTK_GPHY_LED_TX_BLINK_SET);
++	if (ret)
++		return ret;
++	return mt7530_phy_led_set_phy_mode(phydev, index);
++}
++
++static int mt7530_match_phy_device(struct phy_device *phydev,
++				   const struct phy_driver *phydrv)
++{
++	int estatus;
++
++	if ((phydev->phy_id & phydrv->phy_id_mask) !=
++	    (phydrv->phy_id & phydrv->phy_id_mask))
++		return 0;
++
++	/*
++	 * EN7512 FE shares the 0x03a29412 PHY ID with MT7530.  The vendor
++	 * SDK distinguishes MT7530 by MII reg 15 bit 13 (1000BASE-T full).
++	 */
++	estatus = phy_read(phydev, MII_ESTATUS);
++	if (estatus < 0)
++		return 0;
++
++	return !!(estatus & ESTATUS_1000_TFULL);
++}
++
++static bool mt7530_phy_is_en751221_companion(struct phy_device *phydev)
++{
++	struct device *parent = phydev->mdio.bus->parent;
++
++	return parent && parent->of_node &&
++	       of_device_is_compatible(parent->of_node,
++				       "econet,en751221-switch");
++}
++
++static int mt7530_phy_leds_init(struct phy_device *phydev)
++{
++	struct mtk_socphy_priv *priv = phydev->priv;
++	unsigned int polarity_state;
++	u16 val;
++	int i;
++	int ret;
++
++	/*
++	 * Select the PHY LED engine used by the vendor profile.  Keep the
++	 * per-LED event and polarity bits under control of the LED core.
++	 */
++	ret = phy_write_mmd(phydev, MDIO_MMD_VEND2, MTK_PHY_LED_BCR,
++			    MTK_PHY_LED_BCR_DEFAULT);
++	if (ret < 0)
++		return ret;
++
++	for (i = 0; i < MT7530_PHY_NUM_LEDS; i++) {
++		polarity_state = mt7530_phy_led_state_bit(i,
++						       MT7530_LED_STATE_ACTIVE_LOW);
++		val = MTK_PHY_LED_ON_ENABLE;
++		if (test_bit(polarity_state, &priv->led_state))
++			val |= MTK_PHY_LED_ON_POLARITY;
++
++		ret = phy_modify_mmd(phydev, MDIO_MMD_VEND2,
++					     i ? MTK_PHY_LED1_ON_CTRL :
++						 MTK_PHY_LED0_ON_CTRL,
++					     MTK_PHY_LED_ON_ENABLE |
++						 MTK_PHY_LED_ON_POLARITY,
++					     val);
++		if (ret < 0)
++			return ret;
++	}
++
++	return 0;
++}
++
+ static int mt7530_phy_probe(struct phy_device *phydev)
+ {
++	struct mtk_socphy_priv *priv;
++	int ret;
++
++	/*
++	 * The EN751221 companion profile expects a clean MT7530 PHY before
++	 * configuration.  Do the reset before OF registers the PHY LEDs so
++	 * that active-low/high settings applied by the LED core survive.
++	 */
++	if (mt7530_phy_is_en751221_companion(phydev)) {
++		ret = genphy_soft_reset(phydev);
++		if (ret)
++			return ret;
++	}
++
+ 	/* The MT7530 internal GE PHY has broken EEE: with EEE advertised,
+ 	 * some link partners fail to establish a stable link (on a 2-pair
+ 	 * cable, 1000BASE-T training fails and the port loops instead of
+@@ -72,13 +422,125 @@
+ 	 * Clear the advertisement as early as possible, before anything
+ 	 * can negotiate EEE with the link partner.
+ 	 */
+-	return phy_write_mmd(phydev, MDIO_MMD_AN, MDIO_AN_EEE_ADV, 0);
++	ret = phy_write_mmd(phydev, MDIO_MMD_AN, MDIO_AN_EEE_ADV, 0);
++	if (ret)
++		return ret;
++
++	priv = devm_kzalloc(&phydev->mdio.dev, sizeof(*priv), GFP_KERNEL);
++	if (!priv)
++		return -ENOMEM;
++
++	phydev->priv = priv;
++
++	ret = mt7530_phy_leds_init(phydev);
++	if (ret)
++		return ret;
++
++	mtk_phy_leds_state_init(phydev);
++
++	return 0;
++}
++
++static int mt7530_phy_led_polarity_set(struct phy_device *phydev, int index,
++				       unsigned long modes)
++{
++	struct mtk_socphy_priv *priv = phydev->priv;
++	unsigned int polarity_state;
++	bool active_low = false;
++	u16 val = 0;
++	u32 mode;
++	int ret;
++
++	if (index > 1)
++		return -EINVAL;
++
++	for_each_set_bit(mode, &modes, __PHY_LED_MODES_NUM) {
++		switch (mode) {
++		case PHY_LED_ACTIVE_LOW:
++			active_low = true;
++			val = MTK_PHY_LED_ON_POLARITY;
++			break;
++		case PHY_LED_ACTIVE_HIGH:
++			active_low = false;
++			break;
++		default:
++			return -EINVAL;
++		}
++	}
++
++	ret = phy_modify_mmd(phydev, MDIO_MMD_VEND2,
++			     index ? MTK_PHY_LED1_ON_CTRL :
++				     MTK_PHY_LED0_ON_CTRL,
++			     MTK_PHY_LED_ON_POLARITY, val);
++	if (ret)
++		return ret;
++
++	polarity_state = mt7530_phy_led_state_bit(index,
++					       MT7530_LED_STATE_ACTIVE_LOW);
++	if (active_low)
++		set_bit(polarity_state, &priv->led_state);
++	else
++		clear_bit(polarity_state, &priv->led_state);
++
++	return 0;
++}
++
++static int mt7530_phy_en751221_config_init(struct phy_device *phydev)
++{
++	int ret;
++
++	/*
++	 * The EN7512 vendor SDK applies the MT7530 E3.0 PHY profile to
++	 * all five PHYs after reset.  Without this profile the PHY IDs are
++	 * readable over MDIO, but link detection on EN751221 companion MCM
++	 * boards is unreliable or never completes.
++	 */
++	/* Clause 22 local data. */
++	ret = phy_write(phydev, MII_CTRL1000, 0x1e00);
++	if (ret < 0)
++		return ret;
++
++	ret = phy_write_paged(phydev, MTK_PHY_PAGE_EXTENDED_1, 0x14, 0x3a04);
++	if (ret < 0)
++		return ret;
++
++	/* Clause 45 global/local data from mt7530GePhyCfgLoad(E3.0). */
++	ret = phy_write_mmd(phydev, MDIO_MMD_VEND2, 0x0417, 0x7775);
++	if (ret < 0)
++		return ret;
++
++	ret = phy_write_mmd(phydev, MDIO_MMD_VEND1, 0x00a6, 0x0350);
++	if (ret < 0)
++		return ret;
++
++	ret = phy_write_mmd(phydev, MDIO_MMD_VEND1, 0x0012, 0xd210);
++	if (ret < 0)
++		return ret;
++
++	/* Vendor profile disables 100/1000BASE-T EEE advertisement. */
++	ret = phy_write_mmd(phydev, MDIO_MMD_AN, 0x003c, 0x0000);
++	if (ret < 0)
++		return ret;
++
++	ret = mt7530_phy_leds_init(phydev);
++	if (ret)
++		return ret;
++
++	mtk_phy_leds_state_init(phydev);
++
++	return 0;
+ }
+ 
+ static int mt7530_phy_config_init(struct phy_device *phydev)
+ {
+ 	int ret;
+ 
++	if (mt7530_phy_is_en751221_companion(phydev)) {
++		ret = mt7530_phy_en751221_config_init(phydev);
++		if (ret)
++			return ret;
++	}
++
+ 	mtk_gephy_config_init(phydev);
+ 
+ 	/* The probe() clear alone is not durable: phy_init_hw() replays only
+@@ -96,8 +558,10 @@
+ 	phy_disable_eee(phydev);
+ 
+ 	/* Increase post_update_timer */
+-	phy_write_paged(phydev, MTK_PHY_PAGE_EXTENDED_3,
+-			MTK_PHY_RG_LPI_PCS_DSP_CTRL_REG11, 0x4b);
++	ret = phy_write_paged(phydev, MTK_PHY_PAGE_EXTENDED_3,
++			      MTK_PHY_RG_LPI_PCS_DSP_CTRL_REG11, 0x4b);
++	if (ret < 0)
++		return ret;
+ 
+ 	return 0;
+ }
+@@ -162,6 +626,7 @@
+ 	{
+ 		PHY_ID_MATCH_EXACT(MTK_GPHY_ID_MT7530),
+ 		.name		= "MediaTek MT7530 PHY",
++		.match_phy_device = mt7530_match_phy_device,
+ 		.probe		= mt7530_phy_probe,
+ 		.config_init	= mt7530_phy_config_init,
+ 		/* Interrupts are handled by the switch, not the PHY
+@@ -173,6 +638,11 @@
+ 		.resume		= genphy_resume,
+ 		.read_page	= mtk_phy_read_page,
+ 		.write_page	= mtk_phy_write_page,
++		.led_brightness_set = mt7530_phy_led_brightness_set,
++		.led_hw_is_supported = mt7530_phy_led_hw_is_supported,
++		.led_hw_control_set = mt7530_phy_led_hw_control_set,
++		.led_hw_control_get = mt7530_phy_led_hw_control_get,
++		.led_polarity_set = mt7530_phy_led_polarity_set,
+ 	},
+ 	{
+ 		PHY_ID_MATCH_EXACT(MTK_GPHY_ID_MT7531),
+diff --git a/drivers/net/phy/mediatek/mtk-phy-lib.c b/drivers/net/phy/mediatek/mtk-phy-lib.c
+--- a/drivers/net/phy/mediatek/mtk-phy-lib.c
++++ b/drivers/net/phy/mediatek/mtk-phy-lib.c
+@@ -1,10 +1,10 @@
+ // SPDX-License-Identifier: GPL-2.0
+-#include <linux/phy.h>
+ #include <linux/module.h>
+-
++#include <linux/phy.h>
+ #include <linux/netdevice.h>
+ 
+ #include "mtk.h"
++#include "mtk-ge-soc.h"
+ 
+ /* Difference between functions with mtk_tr* and __mtk_tr* prefixes is
+  * mtk_tr* functions: wrapped by page switching operations
+@@ -36,8 +36,8 @@
+ 		*tr_high, *tr_low);
+ }
+ 
+-static void __mtk_tr_write(struct phy_device *phydev, u8 ch_addr, u8 node_addr,
+-			   u8 data_addr, u32 tr_data)
++void __mtk_tr_write(struct phy_device *phydev, u8 ch_addr, u8 node_addr,
++		    u8 data_addr, u32 tr_data)
+ {
+ 	__phy_write(phydev, 0x11, tr_data & 0xffff);
+ 	__phy_write(phydev, 0x12, tr_data >> 16);
+@@ -45,6 +45,7 @@
+ 		tr_data >> 16, tr_data & 0xffff);
+ 	__mtk_tr_access(phydev, false, ch_addr, node_addr, data_addr);
+ }
++EXPORT_SYMBOL_GPL(__mtk_tr_write);
+ 
+ void __mtk_tr_modify(struct phy_device *phydev, u8 ch_addr, u8 node_addr,
+ 		     u8 data_addr, u32 mask, u32 set)
+@@ -95,6 +96,34 @@
+ }
+ EXPORT_SYMBOL_GPL(mtk_phy_write_page);
+ 
++int mtk_cal_cycle_wait(struct phy_device *phydev)
++{
++	int reg_val;
++	int ret;
++
++	phy_set_bits_mmd(phydev, MDIO_MMD_VEND1, MTK_PHY_RG_AD_CALIN,
++			 MTK_PHY_DA_CALIN_FLAG);
++
++	ret = phy_read_mmd_poll_timeout(phydev, MDIO_MMD_VEND1,
++					MTK_PHY_RG_AD_CAL_CLK, reg_val,
++					reg_val & MTK_PHY_DA_CAL_CLK, 500,
++					ANALOG_INTERNAL_OPERATION_MAX_US,
++					false);
++	if (ret) {
++		phydev_err(phydev, "Calibration cycle timeout\n");
++		return ret;
++	}
++
++	phy_clear_bits_mmd(phydev, MDIO_MMD_VEND1, MTK_PHY_RG_AD_CALIN,
++			   MTK_PHY_DA_CALIN_FLAG);
++	ret = phy_read_mmd(phydev, MDIO_MMD_VEND1, MTK_PHY_RG_AD_CAL_COMP);
++	if (ret < 0)
++		return ret;
++
++	return FIELD_GET(MTK_PHY_AD_CAL_COMP_OUT_MASK, ret);
++}
++EXPORT_SYMBOL_GPL(mtk_cal_cycle_wait);
++
+ int mtk_phy_led_hw_is_supported(struct phy_device *phydev, u8 index,
+ 				unsigned long rules,
+ 				unsigned long supported_triggers)
+@@ -348,6 +377,78 @@
+ }
+ EXPORT_SYMBOL_GPL(mtk_phy_leds_state_init);
+ 
++int mt798x_phy_led_blink_set(struct phy_device *phydev, u8 index,
++			     unsigned long *delay_on,
++			     unsigned long *delay_off)
++{
++	bool blinking = false;
++	int err;
++
++	err = mtk_phy_led_num_dly_cfg(index, delay_on, delay_off, &blinking);
++	if (err < 0)
++		return err;
++
++	err = mtk_phy_hw_led_blink_set(phydev, index, blinking);
++	if (err)
++		return err;
++
++	return mtk_phy_hw_led_on_set(phydev, index, MTK_GPHY_LED_ON_MASK,
++				     false);
++}
++EXPORT_SYMBOL_GPL(mt798x_phy_led_blink_set);
++
++int mt798x_phy_led_brightness_set(struct phy_device *phydev,
++				  u8 index, enum led_brightness value)
++{
++	int err;
++
++	err = mtk_phy_hw_led_blink_set(phydev, index, false);
++	if (err)
++		return err;
++
++	return mtk_phy_hw_led_on_set(phydev, index, MTK_GPHY_LED_ON_MASK,
++				     (value != LED_OFF));
++}
++EXPORT_SYMBOL_GPL(mt798x_phy_led_brightness_set);
++
++static const unsigned long supported_triggers =
++	BIT(TRIGGER_NETDEV_FULL_DUPLEX) |
++	BIT(TRIGGER_NETDEV_HALF_DUPLEX) |
++	BIT(TRIGGER_NETDEV_LINK)        |
++	BIT(TRIGGER_NETDEV_LINK_10)     |
++	BIT(TRIGGER_NETDEV_LINK_100)    |
++	BIT(TRIGGER_NETDEV_LINK_1000)   |
++	BIT(TRIGGER_NETDEV_RX)          |
++	BIT(TRIGGER_NETDEV_TX);
++
++int mt798x_phy_led_hw_is_supported(struct phy_device *phydev, u8 index,
++				   unsigned long rules)
++{
++	return mtk_phy_led_hw_is_supported(phydev, index, rules,
++					   supported_triggers);
++}
++EXPORT_SYMBOL_GPL(mt798x_phy_led_hw_is_supported);
++
++int mt798x_phy_led_hw_control_get(struct phy_device *phydev, u8 index,
++				  unsigned long *rules)
++{
++	return mtk_phy_led_hw_ctrl_get(phydev, index, rules,
++				       MTK_GPHY_LED_ON_SET,
++				       MTK_GPHY_LED_RX_BLINK_SET,
++				       MTK_GPHY_LED_TX_BLINK_SET);
++};
++EXPORT_SYMBOL_GPL(mt798x_phy_led_hw_control_get);
++
++int mt798x_phy_led_hw_control_set(struct phy_device *phydev, u8 index,
++				  unsigned long rules)
++{
++	return mtk_phy_led_hw_ctrl_set(phydev, index, rules,
++				       MTK_GPHY_LED_ON_SET,
++				       MTK_GPHY_LED_RX_BLINK_SET,
++				       MTK_GPHY_LED_TX_BLINK_SET);
++};
++EXPORT_SYMBOL_GPL(mt798x_phy_led_hw_control_set);
++
+ MODULE_DESCRIPTION("MediaTek Ethernet PHY driver common");
+ MODULE_AUTHOR("Sky Huang <SkyLake.Huang@mediatek.com>");
+ MODULE_AUTHOR("Daniel Golle <daniel@makrotopia.org>");
+diff --git a/drivers/net/phy/mediatek/mtk.h b/drivers/net/phy/mediatek/mtk.h
+--- a/drivers/net/phy/mediatek/mtk.h
++++ b/drivers/net/phy/mediatek/mtk.h
+@@ -13,10 +13,14 @@
+ 
+ #define MTK_EXT_PAGE_ACCESS			0x1f
+ #define MTK_PHY_PAGE_EXTENDED_1			0x0001
++#define MTK_PHY_PAGE_EXTENDED_3			0x0003
+ #define MTK_PHY_PAGE_STANDARD			0x0000
+ #define MTK_PHY_PAGE_EXTENDED_52B5		0x52b5
+ 
+ /* Registers on MDIO_MMD_VEND2 */
++#define MTK_PHY_LED_BCR				0x21
++#define   MTK_PHY_LED_BCR_DEFAULT		0x800a
++
+ #define MTK_PHY_LED0_ON_CTRL			0x24
+ #define MTK_PHY_LED1_ON_CTRL			0x26
+ #define   MTK_GPHY_LED_ON_MASK			GENMASK(6, 0)
+@@ -72,6 +76,8 @@
+ 	unsigned long		led_state;
+ };
+ 
++void __mtk_tr_write(struct phy_device *phydev, u8 ch_addr, u8 node_addr,
++		    u8 data_addr, u32 tr_data);
+ void __mtk_tr_modify(struct phy_device *phydev, u8 ch_addr, u8 node_addr,
+ 		     u8 data_addr, u32 mask, u32 set);
+ void mtk_tr_modify(struct phy_device *phydev, u8 ch_addr, u8 node_addr,
+@@ -83,6 +89,7 @@
+ 
+ int mtk_phy_read_page(struct phy_device *phydev);
+ int mtk_phy_write_page(struct phy_device *phydev, int page);
++int mtk_cal_cycle_wait(struct phy_device *phydev);
+ 
+ int mtk_phy_led_hw_is_supported(struct phy_device *phydev, u8 index,
+ 				unsigned long rules,
+@@ -101,4 +108,16 @@
+ 			     bool blinking);
+ void mtk_phy_leds_state_init(struct phy_device *phydev);
+ 
++int mt798x_phy_led_blink_set(struct phy_device *phydev, u8 index,
++			     unsigned long *delay_on,
++			     unsigned long *delay_off);
++int mt798x_phy_led_brightness_set(struct phy_device *phydev,
++				  u8 index, enum led_brightness value);
++int mt798x_phy_led_hw_is_supported(struct phy_device *phydev, u8 index,
++				   unsigned long rules);
++int mt798x_phy_led_hw_control_get(struct phy_device *phydev, u8 index,
++				  unsigned long *rules);
++int mt798x_phy_led_hw_control_set(struct phy_device *phydev, u8 index,
++				  unsigned long rules);
++
+ #endif /* _MTK_EPHY_H_ */
