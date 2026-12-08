@@ -50,12 +50,12 @@ define Device/RouterBoot
   BLOCKSIZE := 128k
   PAGESIZE := 2048
   # KERNEL_SIZE := 7168k
-  KERNEL_NAME := vmlinuz
-  KERNEL_INITRAMFS_NAME := vmlinuz-initramfs
+  KERNEL_NAME := vmlinux.elf
+  KERNEL_INITRAMFS_NAME := vmlinux-initramfs.elf
   KERNEL_INITRAMFS_SUFFIX := -routerboot.elf
-  KERNEL_INITRAMFS := kernel-bin | append-dtb-elf | \
+  KERNEL_INITRAMFS := routerboot-kernel | append-dtb-elf | \
     routerboot-elf 0x08000000
-  KERNEL := kernel-bin | append-dtb-elf | \
+  KERNEL := routerboot-kernel | append-dtb-elf | \
     routerboot-elf 0x08000000
   IMAGES := sysupgrade.bin
   IMAGE/sysupgrade.bin := append-kernel | \
@@ -143,6 +143,11 @@ endef
 
 define Build/fill-zero
   dd if=/dev/zero count=$$(( $1 - $$(stat -c%s $@) ))B >> $@
+endef
+
+# RouterBoot loads the compressed decompressor ELF; its .appended_dtb section.
+define Build/routerboot-kernel
+  $(CP) $(LINUX_DIR)/arch/arm/boot/compressed/vmlinux $@
 endef
 
 define Build/routerboot-elf

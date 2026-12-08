@@ -2,7 +2,7 @@ ARCH:=arm
 SUBTARGET:=an7552
 BOARDNAME:=AN7552 / AN7563
 CPU_TYPE:=cortex-a7
-KERNELNAME:=Image dtbs vmlinuz
+KERNELNAME:=Image dtbs zImage
 FEATURES+=source-only
 
 DEFAULT_PACKAGES += \
